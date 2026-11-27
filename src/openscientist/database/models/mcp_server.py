@@ -14,6 +14,7 @@ from sqlalchemy import (
     false,
     func,
 )
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -100,3 +101,16 @@ class McpServerRevision(Base):
     disabled: Mapped[bool] = mapped_column(Boolean)
     changed_by: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class McpServerCheck(Base):
+    __tablename__ = "mcp_server_checks"
+
+    server_id: Mapped[UUID] = mapped_column(
+        ForeignKey("mcp_servers.id", ondelete="CASCADE"), primary_key=True
+    )
+    revision: Mapped[int] = mapped_column(Integer)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(Text)
+    identity: Mapped[str] = mapped_column(Text)
+    tools: Mapped[list[str]] = mapped_column(ARRAY(Text))
