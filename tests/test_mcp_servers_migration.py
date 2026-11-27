@@ -32,7 +32,7 @@ def _migration(path: Path = _MIGRATION) -> ModuleType:
 
 def test_the_catalog_is_the_single_head_after_admins_grant_admins() -> None:
     scripts = ScriptDirectory.from_config(Config(str(_ROOT / "alembic.ini")))
-    assert scripts.get_heads() == ["mcp_server_revisions"]
+    assert scripts.get_heads() == ["mcp_server_checks"]
     revision = scripts.get_revision("mcp_servers")
     assert revision is not None
     assert revision.down_revision == "admins_grant_admins"
@@ -83,6 +83,8 @@ async def test_mcp_servers_upgrades_and_downgrades_cleanly(test_engine: AsyncEng
     module = _migration()
     revisions = _migration(_MIGRATION.with_name("2026-11-27_1600_mcp_server_revisions.py"))
 
+    checks = _migration(_MIGRATION.with_name("2026-11-27_1700_mcp_server_checks.py"))
+
     def run(connection: Connection) -> None:
         # DDL is transactional in Postgres, so rolling back keeps the shared schema.
         transaction = connection.begin()
@@ -90,11 +92,13 @@ async def test_mcp_servers_upgrades_and_downgrades_cleanly(test_engine: AsyncEng
             # As the migrations run, so the owner's default privileges apply.
             connection.execute(text("SET LOCAL ROLE openscientist_owner"))
             with Operations.context(MigrationContext.configure(connection)):
+                checks.downgrade()
                 revisions.downgrade()
                 module.downgrade()
                 assert not _table_exists(connection)
                 module.upgrade()
                 revisions.upgrade()
+                checks.upgrade()
             assert _table_exists(connection)
             rls = connection.execute(
                 text(

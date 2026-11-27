@@ -17,6 +17,7 @@ from openscientist.admin.mcp_servers import (
 )
 from openscientist.webapp_components.components.banners import render_alert_banner
 from openscientist.webapp_components.components.common import render_empty_state
+from openscientist.webapp_components.pages.mcp_discovery_panel import render_discovery
 from openscientist.webapp_components.utils import in_page_client
 from openscientist.webapp_components.utils.permissions import admin_access
 
@@ -53,8 +54,7 @@ async def render_mcp_servers_panel(page_user_id: str) -> None:
     with ui.column().classes("w-full gap-4"):
         ui.markdown("## MCP Servers")
         ui.label(
-            "Registered servers stay inactive: no job uses them, and OpenScientist "
-            "never contacts them."
+            "Test a registered endpoint to see its available tools. Jobs require separate access."
         ).classes("text-sm text-gray-600")
 
         with ui.card().classes("w-full"):
@@ -102,7 +102,7 @@ async def render_mcp_servers_panel(page_user_id: str) -> None:
                 render_empty_state("No MCP servers registered yet.")
                 return
             by_id = {str(server.id): server for server in servers}
-            ui.label("Select a server to edit or disable it.")
+            ui.label("Select a server to test, edit, or disable it.")
             table = ui.table(
                 columns=_COLUMNS, rows=_rows(servers), row_key="id", selection="single"
             ).classes("w-full")
@@ -117,7 +117,11 @@ async def render_mcp_servers_panel(page_user_id: str) -> None:
             if not event.selection:
                 return
             entry = by_id.get(event.selection[0].get("id"))
-            if entry is None or entry.disabled:
+            if entry is None:
+                return
+            with editor:
+                await render_discovery(entry, servers_container.clear)
+            if entry.disabled or editor.is_deleted:
                 return
             with editor, ui.card().classes("w-full"):
                 ui.label(f"Edit {entry.slug} - revision {entry.revision}")

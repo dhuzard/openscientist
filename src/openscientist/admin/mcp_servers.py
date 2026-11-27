@@ -23,11 +23,13 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from openscientist.admin.mcp_discovery import Inventory
 from openscientist.database.models import McpServer
 from openscientist.database.models.mcp_server import (
     MCP_SERVER_DISPLAY_NAME_MAX_LENGTH,
     MCP_SERVER_SLUG_PATTERN,
     MCP_SERVER_URL_MAX_LENGTH,
+    McpServerCheck,
     McpServerRevision,
 )
 
@@ -178,14 +180,9 @@ async def revise_mcp_server(
     registration: McpServerRegistration | None = None,
 ) -> tuple[bool, str]:
     """Append an edit, or disable the selected revision when no edit is supplied."""
-    row = (
-        (await session.execute(_catalog_query().where(McpServer.id == server_id)))
-        .mappings()
-        .one_or_none()
-    )
-    if row is None:
+    current = await current_catalog_entry(session, server_id)
+    if current is None:
         return False, "Server no longer exists"
-    current = CatalogEntry(**row)
     stale = "The server changed. Reload its current revision before trying again."
     if current.revision != expected_revision:
         return False, stale
@@ -251,3 +248,41 @@ async def register_mcp_server(
         return False, f'An MCP server with the slug "{registration.slug}" is already registered'
     await session.commit()
     return True, f'Registered "{registration.display_name}" as inactive'
+
+
+async def current_catalog_entry(session: AsyncSession, server_id: UUID) -> CatalogEntry | None:
+    row = (
+        (await session.execute(_catalog_query().where(McpServer.id == server_id)))
+        .mappings()
+        .one_or_none()
+    )
+    return CatalogEntry(**row) if row is not None else None
+
+
+async def record_discovery(
+    session: AsyncSession, entry: CatalogEntry, started_at: datetime, result: Inventory
+) -> None:
+    write = insert(McpServerCheck).values(
+        server_id=entry.id,
+        revision=entry.revision,
+        started_at=started_at,
+        status=result.status,
+        identity=result.identity,
+        tools=list(result.tools),
+    )
+    # A slower probe of an older revision (or an earlier click) must not replace a newer check.
+    await session.execute(
+        write.on_conflict_do_update(
+            index_elements=[McpServerCheck.server_id],
+            set_={
+                key: write.excluded[key]
+                for key in ("revision", "started_at", "status", "identity", "tools")
+            },
+            where=(McpServerCheck.revision < entry.revision)
+            | (
+                (McpServerCheck.revision == entry.revision)
+                & (McpServerCheck.started_at < started_at)
+            ),
+        )
+    )
+    await session.commit()

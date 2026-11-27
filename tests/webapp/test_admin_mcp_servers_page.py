@@ -395,3 +395,49 @@ async def test_revoked_admin_cannot_disable_an_open_entry(
     async with AsyncSession(test_engine) as db:
         [entry] = await mcp_servers_panel.list_mcp_servers(db)
         assert entry.revision == 1 and not entry.disabled
+
+
+@pytest.mark.asyncio
+async def test_probe_result_survives_reload_and_becomes_stale_after_edit(
+    people: _People, test_engine: AsyncEngine
+) -> None:
+    async with AsyncSession(test_engine) as db:
+        db.add(McpServer(slug="fixture", display_name="Fixture", url="http://127.0.0.1/mcp"))
+        await db.commit()
+    async with user_simulation(
+        root=partial(render_mcp_servers_panel, str(people.admin))
+    ) as browser:
+        await _open(browser, people.admin_token)
+        await _select_server(browser)
+        browser.find(kind=ui.button, content="Test connection").click()
+        await browser.should_see("Destination blocked", retries=50)
+        await browser.open("/")
+        await _select_server(browser)
+        await browser.should_see("Admin web service", retries=50)
+        browser.find(kind=ui.input, content="Server URL").clear().type(
+            "https://different.example.org/mcp"
+        )
+        browser.find(kind=ui.button, content="Save changes").click()
+        await browser.should_see("Saved fixture at revision 2", retries=50)
+        await _select_server(browser)
+        await browser.should_see("Stale result for an earlier configuration.", retries=50)
+
+
+@pytest.mark.asyncio
+async def test_revoked_admin_cannot_probe_an_open_entry(
+    people: _People, test_engine: AsyncEngine
+) -> None:
+    from openscientist.database.models.mcp_server import McpServerCheck
+
+    await _add(test_engine, "private", "Private")
+    async with user_simulation(
+        root=partial(render_mcp_servers_panel, str(people.admin))
+    ) as browser:
+        await _open(browser, people.admin_token)
+        await _select_server(browser)
+        await _revoke(test_engine, people.admin, "demoted")
+        browser.find(kind=ui.button, content="Test connection").click()
+        await browser.should_see(_STALE, retries=50)
+        await browser.should_not_see(kind=ui.table)
+    async with AsyncSession(test_engine) as db:
+        assert (await db.execute(select(McpServerCheck))).scalars().all() == []

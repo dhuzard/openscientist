@@ -352,3 +352,36 @@ async def test_two_edits_of_one_version_commit_only_once(admin_id: UUID) -> None
         [edited] = await list_mcp_servers(session)
         assert edited.revision == 2
         assert edited.display_name in {"First edit", "Second edit"}
+
+
+@pytest.mark.asyncio
+async def test_slower_discovery_cannot_replace_a_later_check(admin_id: UUID) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from openscientist.admin.mcp_discovery import Inventory
+    from openscientist.admin.mcp_servers import record_discovery
+    from openscientist.database.models.mcp_server import McpServerCheck
+
+    start = datetime.now(UTC)
+    async with get_admin_session() as session:
+        await register_mcp_server(session, _valid(), admin_id)
+        [first] = await list_mcp_servers(session)
+        change = McpServerRegistration(
+            slug=first.slug, display_name="Second", url="https://new.example.org/mcp"
+        )
+        assert (await revise_mcp_server(session, first.id, 1, admin_id, registration=change))[0]
+        [second] = await list_mcp_servers(session)
+        await record_discovery(session, second, start, Inventory("Connected", "Example", ("s2",)))
+        await record_discovery(
+            session, first, start + timedelta(seconds=10), Inventory("Timed out")
+        )
+        await record_discovery(
+            session, second, start - timedelta(seconds=1), Inventory("Connection failed")
+        )
+        result = await session.get(McpServerCheck, first.id)
+        assert (
+            result
+            and result.status == "Connected"
+            and result.revision == 2
+            and result.tools == ["s2"]
+        )
