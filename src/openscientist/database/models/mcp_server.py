@@ -1,8 +1,19 @@
 """The admins' catalog of remote MCP servers."""
 
+from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Text, UniqueConstraint, false
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Text,
+    UniqueConstraint,
+    false,
+    func,
+)
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -62,3 +73,30 @@ class McpServer(UUIDv7Mixin, Base):
 
     def __repr__(self) -> str:
         return f"<McpServer(slug={self.slug!r})>"
+
+
+class McpServerRevision(Base):
+    """The registration holds revision one. Edits and disable actions append later versions."""
+
+    __tablename__ = "mcp_server_revisions"
+    __table_args__ = (
+        CheckConstraint("revision >= 2", name="ck_mcp_server_revision_number"),
+        CheckConstraint(
+            "display_name = btrim(display_name) AND char_length(display_name) BETWEEN 1 AND 200",
+            name="ck_mcp_server_revision_name",
+        ),
+        CheckConstraint(
+            r"url ~ '^https?://[^\s/?#@]+([/?#][^\s]*)?$' AND char_length(url) <= 2048",
+            name="ck_mcp_server_revision_url",
+        ),
+    )
+
+    server_id: Mapped[UUID] = mapped_column(
+        ForeignKey("mcp_servers.id", ondelete="CASCADE"), primary_key=True
+    )
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    display_name: Mapped[str] = mapped_column(Text)
+    url: Mapped[str] = mapped_column(Text)
+    disabled: Mapped[bool] = mapped_column(Boolean)
+    changed_by: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
