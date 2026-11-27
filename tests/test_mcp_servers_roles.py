@@ -24,6 +24,9 @@ _INSERT = (
 _EVERY_STATEMENT = (
     "SELECT 1 FROM mcp_servers LIMIT 1",
     _INSERT,
+    "SELECT * FROM mcp_server_revisions",
+    "DELETE FROM mcp_server_revisions",
+    "INSERT INTO mcp_server_revisions DEFAULT VALUES",
     "UPDATE mcp_servers SET is_active = false",
     "DELETE FROM mcp_servers",
     "TRUNCATE mcp_servers",
@@ -111,6 +114,8 @@ async def test_the_admin_login_reads_and_adds_but_cannot_change_or_delete(
                 "UPDATE mcp_servers SET url = 'https://b.example.org/'",
                 "DELETE FROM mcp_servers",
                 "TRUNCATE mcp_servers",
+                "UPDATE mcp_server_revisions SET disabled = true",
+                "DELETE FROM mcp_server_revisions",
             ),
         )
         assert await conn.fetchval("SELECT count(*) FROM mcp_servers WHERE is_active") == 0

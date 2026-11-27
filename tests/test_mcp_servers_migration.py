@@ -22,8 +22,8 @@ _ROLES = ("openscientist_app", "openscientist_agent", "openscientist_web", "open
 _PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 
 
-def _migration() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("mcp_servers", _MIGRATION)
+def _migration(path: Path = _MIGRATION) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -32,7 +32,7 @@ def _migration() -> ModuleType:
 
 def test_the_catalog_is_the_single_head_after_admins_grant_admins() -> None:
     scripts = ScriptDirectory.from_config(Config(str(_ROOT / "alembic.ini")))
-    assert scripts.get_heads() == ["mcp_servers"]
+    assert scripts.get_heads() == ["mcp_server_revisions"]
     revision = scripts.get_revision("mcp_servers")
     assert revision is not None
     assert revision.down_revision == "admins_grant_admins"
@@ -81,6 +81,7 @@ def _constraints(connection: Connection) -> set[str]:
 @pytest.mark.asyncio
 async def test_mcp_servers_upgrades_and_downgrades_cleanly(test_engine: AsyncEngine) -> None:
     module = _migration()
+    revisions = _migration(_MIGRATION.with_name("2026-11-27_1600_mcp_server_revisions.py"))
 
     def run(connection: Connection) -> None:
         # DDL is transactional in Postgres, so rolling back keeps the shared schema.
@@ -89,9 +90,11 @@ async def test_mcp_servers_upgrades_and_downgrades_cleanly(test_engine: AsyncEng
             # As the migrations run, so the owner's default privileges apply.
             connection.execute(text("SET LOCAL ROLE openscientist_owner"))
             with Operations.context(MigrationContext.configure(connection)):
+                revisions.downgrade()
                 module.downgrade()
                 assert not _table_exists(connection)
                 module.upgrade()
+                revisions.upgrade()
             assert _table_exists(connection)
             rls = connection.execute(
                 text(

@@ -5,14 +5,16 @@ from typing import Any
 from uuid import UUID
 
 from nicegui import ui
+from nicegui.events import TableSelectionEventArguments
 
 from openscientist.admin.mcp_servers import (
+    CatalogEntry,
     McpServerRegistration,
     list_mcp_servers,
     parse_registration,
     register_mcp_server,
+    revise_mcp_server,
 )
-from openscientist.database.models import McpServer
 from openscientist.webapp_components.components.banners import render_alert_banner
 from openscientist.webapp_components.components.common import render_empty_state
 from openscientist.webapp_components.utils import in_page_client
@@ -24,19 +26,21 @@ _COLUMNS: list[dict[str, Any]] = [
     {"name": "slug", "label": "Slug", "field": "slug", "align": "left"},
     {"name": "display_name", "label": "Display name", "field": "display_name", "align": "left"},
     {"name": "url", "label": "URL", "field": "url", "align": "left"},
+    {"name": "revision", "label": "Revision", "field": "revision", "align": "right"},
     {"name": "status", "label": "Status", "field": "status", "align": "center"},
     {"name": "created_at", "label": "Registered", "field": "created_at", "align": "left"},
 ]
 
 
-def _rows(servers: list[McpServer]) -> list[dict[str, Any]]:
+def _rows(servers: list[CatalogEntry]) -> list[dict[str, Any]]:
     return [
         {
             "id": str(server.id),
             "slug": server.slug,
             "display_name": server.display_name,
             "url": server.url,
-            "status": "Active" if server.is_active else "Inactive",
+            "revision": server.revision,
+            "status": "Disabled" if server.disabled else "Inactive",
             "created_at": server.created_at.strftime("%Y-%m-%d %H:%M"),
         }
         for server in servers
@@ -97,7 +101,71 @@ async def render_mcp_servers_panel(page_user_id: str) -> None:
             if not servers:
                 render_empty_state("No MCP servers registered yet.")
                 return
-            ui.table(columns=_COLUMNS, rows=_rows(servers), row_key="id").classes("w-full")
+            by_id = {str(server.id): server for server in servers}
+            ui.label("Select a server to edit or disable it.")
+            table = ui.table(
+                columns=_COLUMNS, rows=_rows(servers), row_key="id", selection="single"
+            ).classes("w-full")
+            editor = ui.column().classes("w-full")
+
+        @in_page_client
+        async def select_server(event: TableSelectionEventArguments) -> None:
+            editor.clear()
+            if await admin_access() is None:
+                servers_container.clear()
+                return
+            if not event.selection:
+                return
+            entry = by_id.get(event.selection[0].get("id"))
+            if entry is None or entry.disabled:
+                return
+            with editor, ui.card().classes("w-full"):
+                ui.label(f"Edit {entry.slug} - revision {entry.revision}")
+                name = ui.input("Server display name", value=entry.display_name)
+                endpoint = ui.input("Server URL", value=entry.url).classes("w-full")
+                with ui.row():
+                    save_button = ui.button("Save changes")
+                    disable_button = ui.button("Disable server", color="negative")
+
+            @in_page_client
+            async def submit(disable: bool) -> None:
+                access = await admin_access()
+                if access is None:
+                    servers_container.clear()
+                    return
+                form_errors.clear()
+                registration = None
+                if not disable:
+                    parsed = parse_registration(entry.slug, name.value, endpoint.value)
+                    if isinstance(parsed, list):
+                        show_form_error("Check server details", ". ".join(parsed))
+                        return
+                    registration = parsed
+                try:
+                    async with access.session() as session:
+                        saved, message = await revise_mcp_server(
+                            session,
+                            entry.id,
+                            entry.revision,
+                            UUID(page_user_id),
+                            registration=registration,
+                        )
+                except Exception:
+                    logger.exception("Could not change MCP server %s", entry.slug)
+                    show_form_error(
+                        "Error", "Could not save this revision. Reload the catalog and try again."
+                    )
+                    return
+                if saved:
+                    ui.notify(message, type="positive")
+                else:
+                    show_form_error("Change not saved", message)
+                await load()
+
+            save_button.on_click(lambda: submit(False))
+            disable_button.on_click(lambda: submit(True))
+
+        table.on_select(select_server)
 
     def show_form_error(title: str, message: str) -> None:
         form_errors.clear()

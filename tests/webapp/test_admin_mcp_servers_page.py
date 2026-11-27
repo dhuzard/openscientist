@@ -345,3 +345,53 @@ async def test_a_non_admin_gets_no_admin_page_and_no_mcp_servers_tab(
 ) -> None:
     _, labels = await served_page(people.member_token, admin_page, _tab_labels)
     assert "MCP Servers" not in labels
+
+
+async def _select_server(browser: SimulatedBrowser) -> None:
+    await browser.should_see(kind=ui.table, retries=50)
+    [row] = _rows(browser)
+    browser.find(ui.table).trigger("selection", {"added": True, "rows": [row], "keys": [row["id"]]})
+    await browser.should_see("Disable server", retries=50)
+
+
+@pytest.mark.asyncio
+async def test_edit_and_disable_a_registered_server(
+    people: _People, test_engine: AsyncEngine
+) -> None:
+    await _add(test_engine, "example", "First")
+    async with user_simulation(
+        root=partial(render_mcp_servers_panel, str(people.admin))
+    ) as browser:
+        await _open(browser, people.admin_token)
+        await _select_server(browser)
+        url = browser.find(kind=ui.input, content="Server URL")
+        url.clear().type("https://changed.example.org/mcp")
+        browser.find(kind=ui.button, content="Save changes").click()
+        await browser.should_see("Saved example at revision 2", retries=50)
+        await browser.open("/")
+        await _select_server(browser)
+        assert _rows(browser)[0]["url"] == "https://changed.example.org/mcp"
+        browser.find(kind=ui.button, content="Disable server").click()
+        await browser.should_see("Disabled example at revision 3", retries=50)
+        await browser.open("/")
+        await browser.should_see(kind=ui.table, retries=50)
+        assert _rows(browser)[0]["status"] == "Disabled"
+
+
+@pytest.mark.asyncio
+async def test_revoked_admin_cannot_disable_an_open_entry(
+    people: _People, test_engine: AsyncEngine
+) -> None:
+    await _add(test_engine, "example", "First")
+    async with user_simulation(
+        root=partial(render_mcp_servers_panel, str(people.admin))
+    ) as browser:
+        await _open(browser, people.admin_token)
+        await _select_server(browser)
+        await _revoke(test_engine, people.admin, "demoted")
+        browser.find(kind=ui.button, content="Disable server").click()
+        await browser.should_see(_STALE, retries=50)
+        await browser.should_not_see(kind=ui.table)
+    async with AsyncSession(test_engine) as db:
+        [entry] = await mcp_servers_panel.list_mcp_servers(db)
+        assert entry.revision == 1 and not entry.disabled

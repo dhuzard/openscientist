@@ -1,13 +1,11 @@
-"""Registering remote MCP servers in the admins' catalog.
-
-A registration stores a slug, a display name and an HTTP(S) URL, and nothing
-more. Nothing here contacts the server, and every registration is inactive.
-"""
+"""Admin catalog of registered MCP servers and their configuration revisions."""
 
 from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -20,7 +18,7 @@ from pydantic import (
     ValidationError,
     field_validator,
 )
-from sqlalchemy import select
+from sqlalchemy import Select, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,6 +28,7 @@ from openscientist.database.models.mcp_server import (
     MCP_SERVER_DISPLAY_NAME_MAX_LENGTH,
     MCP_SERVER_SLUG_PATTERN,
     MCP_SERVER_URL_MAX_LENGTH,
+    McpServerRevision,
 )
 
 logger = logging.getLogger(__name__)
@@ -132,10 +131,93 @@ def parse_registration(slug: Any, display_name: Any, url: Any) -> McpServerRegis
         return messages
 
 
-async def list_mcp_servers(session: AsyncSession) -> list[McpServer]:
-    """Every registered server, by slug."""
-    result = await session.execute(select(McpServer).order_by(McpServer.slug))
-    return list(result.scalars())
+@dataclass(frozen=True)
+class CatalogEntry:
+    id: UUID
+    slug: str
+    display_name: str
+    url: str
+    revision: int
+    disabled: bool
+    is_active: bool
+    created_by: UUID | None
+    created_at: datetime
+
+
+def _catalog_query() -> Select[Any]:
+    latest = (
+        select(McpServerRevision)
+        .distinct(McpServerRevision.server_id)
+        .order_by(McpServerRevision.server_id, McpServerRevision.revision.desc())
+        .subquery()
+    )
+    return select(
+        McpServer.id,
+        McpServer.slug,
+        func.coalesce(latest.c.display_name, McpServer.display_name).label("display_name"),
+        func.coalesce(latest.c.url, McpServer.url).label("url"),
+        func.coalesce(latest.c.revision, 1).label("revision"),
+        func.coalesce(latest.c.disabled, False).label("disabled"),
+        McpServer.is_active,
+        McpServer.created_by,
+        McpServer.created_at,
+    ).outerjoin(latest, latest.c.server_id == McpServer.id)
+
+
+async def list_mcp_servers(session: AsyncSession) -> list[CatalogEntry]:
+    result = await session.execute(_catalog_query().order_by(McpServer.slug))
+    return [CatalogEntry(**row) for row in result.mappings()]
+
+
+async def revise_mcp_server(
+    session: AsyncSession,
+    server_id: UUID,
+    expected_revision: int,
+    changed_by: UUID,
+    *,
+    registration: McpServerRegistration | None = None,
+) -> tuple[bool, str]:
+    """Append an edit, or disable the selected revision when no edit is supplied."""
+    row = (
+        (await session.execute(_catalog_query().where(McpServer.id == server_id)))
+        .mappings()
+        .one_or_none()
+    )
+    if row is None:
+        return False, "Server no longer exists"
+    current = CatalogEntry(**row)
+    stale = "The server changed. Reload its current revision before trying again."
+    if current.revision != expected_revision:
+        return False, stale
+    if current.disabled:
+        return False, "This server is disabled"
+    name, url = current.display_name, current.url
+    if registration is not None:
+        if registration.slug != current.slug:
+            return False, "The server slug cannot change"
+        name, url = registration.display_name, registration.url
+        if (name, url) == (current.display_name, current.url):
+            return True, "No changes to save"
+    version = expected_revision + 1
+    result = await session.scalar(
+        insert(McpServerRevision)
+        .values(
+            server_id=server_id,
+            revision=version,
+            display_name=name,
+            url=url,
+            changed_by=changed_by,
+            disabled=registration is None,
+        )
+        .on_conflict_do_nothing(index_elements=["server_id", "revision"])
+        .returning(McpServerRevision.revision)
+    )
+    if result is None:
+        await session.rollback()
+        return False, stale
+    await session.commit()
+    action = "Disabled" if registration is None else "Saved"
+    return True, f"{action} {current.slug} at revision {version}"
 
 
 async def register_mcp_server(

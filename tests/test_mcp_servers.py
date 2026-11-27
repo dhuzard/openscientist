@@ -18,6 +18,7 @@ from openscientist.admin.mcp_servers import (
     list_mcp_servers,
     parse_registration,
     register_mcp_server,
+    revise_mcp_server,
 )
 from openscientist.database.models import McpServer, User
 from openscientist.database.session import get_admin_session
@@ -300,3 +301,54 @@ async def test_the_table_refuses_a_row_the_validation_would_refuse(
         db.add(McpServer(**row))
         with pytest.raises(IntegrityError, match="ck_mcp_servers_"):
             await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_edit_and_disable_preserve_each_version_and_reject_a_stale_editor(
+    admin_id: UUID,
+) -> None:
+    from openscientist.database.models.mcp_server import McpServerRevision
+
+    async with get_admin_session() as session:
+        await register_mcp_server(session, _valid(), admin_id)
+        [original] = await list_mcp_servers(session)
+        edit = McpServerRegistration(
+            slug=original.slug, display_name="Edited", url="https://new.example.org/mcp"
+        )
+        assert original.revision == 1
+        assert (await revise_mcp_server(session, original.id, 1, admin_id, registration=edit))[0]
+        assert not (await revise_mcp_server(session, original.id, 1, admin_id))[0]
+        [edited] = await list_mcp_servers(session)
+        assert (edited.revision, edited.url, edited.disabled) == (2, edit.url, False)
+        assert (await revise_mcp_server(session, original.id, 2, admin_id, registration=edit))[0]
+        assert (await revise_mcp_server(session, original.id, 2, admin_id))[0]
+        [disabled] = await list_mcp_servers(session)
+        assert (disabled.revision, disabled.disabled) == (3, True)
+        assert not (await revise_mcp_server(session, original.id, 3, admin_id, registration=edit))[
+            0
+        ]
+        first = await session.get(McpServer, original.id)
+        second = await session.get(McpServerRevision, (original.id, 2))
+        assert first is not None and first.url == original.url
+        assert second is not None and second.url == edit.url and second.changed_by == admin_id
+
+
+@pytest.mark.asyncio
+async def test_two_edits_of_one_version_commit_only_once(admin_id: UUID) -> None:
+    async with get_admin_session() as session:
+        await register_mcp_server(session, _valid(), admin_id)
+        [original] = await list_mcp_servers(session)
+
+    async def edit(name: str) -> bool:
+        async with get_admin_session() as session:
+            change = McpServerRegistration(slug=original.slug, url=original.url, display_name=name)
+            saved, _ = await revise_mcp_server(
+                session, original.id, 1, admin_id, registration=change
+            )
+            return saved
+
+    assert sorted(await asyncio.gather(edit("First edit"), edit("Second edit"))) == [False, True]
+    async with get_admin_session() as session:
+        [edited] = await list_mcp_servers(session)
+        assert edited.revision == 2
+        assert edited.display_name in {"First edit", "Second edit"}
