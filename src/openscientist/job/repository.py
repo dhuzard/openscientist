@@ -18,6 +18,7 @@ from openscientist.database.models.research_plan import ResearchPlan
 from openscientist.database.session import thread_safe_admin_session, thread_safe_user_session
 from openscientist.job.status import status_update_statement
 from openscientist.job.types import FailedPhase, JobKind, JobStatus, JobStatusUpdateResult
+from openscientist.skill_provenance import EXPECTED
 
 
 @asynccontextmanager
@@ -84,6 +85,8 @@ async def create_job_row(
             llm_provider=llm_provider,
             llm_config=llm_config,
         )
+        if kind is JobKind.DISCOVERY:
+            job.version_info = {EXPECTED: "true"}
         session.add(job)
         if plan_catalog is not None:
             await session.flush()

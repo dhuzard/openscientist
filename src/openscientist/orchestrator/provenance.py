@@ -10,7 +10,8 @@ import subprocess
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import text, update
+from sqlalchemy import case, cast, func, text, update
+from sqlalchemy.dialects.postgresql import JSONB
 
 from openscientist.agent.base import AgentBackend
 from openscientist.agent.factory import agent_class_for_provider_id
@@ -46,7 +47,15 @@ async def _sync_version_metadata(job_id: str) -> None:
                 await session.execute(
                     update(JobModel)
                     .where(JobModel.id == UUID(job_id))
-                    .values(version_info=version_info)
+                    .values(
+                        version_info=case(
+                            (
+                                func.jsonb_typeof(JobModel.version_info) == "object",
+                                JobModel.version_info,
+                            ),
+                            else_=cast({}, JSONB),
+                        ).op("||")(cast(version_info, JSONB))
+                    )
                 )
                 await session.commit()
     except Exception as e:

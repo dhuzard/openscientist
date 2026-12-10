@@ -467,6 +467,7 @@ Access PubChem compound data.
             assert stats["created"] == 2
             assert stats["errors"] == 0
             requested_urls = [call.args[0] for call in mock_client.get.call_args_list]
+            assert any(url.endswith("/tarball/abc123def456") for url in requested_urls)
             assert all("raw.githubusercontent.com" not in url for url in requested_urls)
 
             # Verify skills were created with correct fields

@@ -12,6 +12,9 @@ An autonomous AI scientist that generates and tests hypotheses from scientific d
 - **MCP administration** — Register, edit and disable server entries and discover the tools a server advertises from the admin panel.
 - **Skill Creator** — Open **Skills → Create skill** to draft, validate, review and export a skill. The built-in catalog also includes six preclinical skills covering study planning, preregistration, statistics, experimental design, FAIR data stewardship and ARRIVE reporting. [Skill Creator guide](docs/SKILL_CREATOR.md)
 - **Active-job controls** — Owners can pause and resume discovery jobs, reduce their iteration limit, or finish early with a report. [Job controls](docs/JOB_RUN_CONTROLS.md)
+- **Artifact inventory** — Download a job’s artifacts to get a ZIP with an RO-Crate inventory of the files you received and their sizes.
+- **Recorded executor calls** — The job-detail API reports successful and failed code executions recorded in the analysis log. Jobs without matching entries show zero for both counts.
+- **Skill provenance** — New discovery jobs record which skill files the agent received. Owners and direct collaborators can download the verified files and manifest with the job artifacts. A missing or mismatched snapshot is flagged when verified files cannot be supplied.
 
 ## Quick start
 

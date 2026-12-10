@@ -10,12 +10,14 @@ from __future__ import annotations
 import base64
 import contextlib
 import io
+import json
 import zipfile
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import unquote
 from uuid import UUID, uuid4
 
 import pymupdf  # type: ignore[import-untyped]
@@ -27,19 +29,22 @@ from PIL import Image
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from openscientist.agent.base import AgentConfig
+from openscientist.agent.codex_agent import CodexAgent
 from openscientist.artifact_packager import (
     ITERATION_LOG_FILE,
     artifact_file,
     create_artifacts_zip_file,
 )
-from openscientist.database.models import Job, JobShare, Session, User
+from openscientist.database.models import AnalysisLog, Job, JobShare, Session, Skill, User
 from openscientist.database.rls import set_current_user
 from openscientist.job.types import JobInfo, JobStatus
 from openscientist.share_service import set_job_public, viewer_has_direct_access
+from openscientist.skill_provenance import ANCHOR, MANIFEST, VERIFICATION, materialize
 from openscientist.webapp_components.components import dialogs as dialog_module
 from openscientist.webapp_components.pages.job_detail import _owner_name, timeline
 from openscientist.webapp_components.utils import client_guard
-from tests.helpers import enable_rls, fake_admin_session
+from tests.helpers import StubCodexProvider, enable_rls, fake_admin_session
 
 # Saved reports that may inline uploads, the agent's raw tool output, and the
 # agent container's log and final error, which only the owner and share
@@ -219,6 +224,14 @@ async def test_a_public_reader_has_no_direct_access(
     assert await viewer_has_direct_access(db_session, job, test_user2.id) is False
 
 
+def _assert_crate_matches_download(zf: zipfile.ZipFile) -> None:
+    graph = json.loads(zf.read("ro-crate-metadata.json"))["@graph"]
+    root = next(entity for entity in graph if entity["@id"] == "./")
+    assert {unquote(part["@id"]) for part in root["hasPart"]} == set(zf.namelist()) - {
+        "ro-crate-metadata.json"
+    }
+
+
 def test_packager_leaves_out_uploads_and_tool_output(tmp_path: Path):
     job_dir = tmp_path / "job"
     (job_dir / "data").mkdir(parents=True)
@@ -335,6 +348,7 @@ async def test_api_artifacts_omit_uploads_for_public_viewers(
                 response = await client.get(f"/api/v1/jobs/{job.id}/artifacts")
         assert response.status_code == 200, response.text
         with zipfile.ZipFile(io.BytesIO(response.content)) as zf:
+            _assert_crate_matches_download(zf)
             names[label] = set(zf.namelist())
 
     assert {"report.md", "data/cohort.csv"} <= names["owner"]
@@ -358,22 +372,44 @@ async def test_view_sharee_of_public_job_still_gets_uploads(
     db_session.add(
         JobShare(job_id=job.id, shared_with_user_id=test_user2.id, permission_level="view")
     )
-    await db_session.commit()
-    await enable_rls(db_session)
     job_dir = tmp_path / str(job.id)
     (job_dir / "data").mkdir(parents=True)
     (job_dir / "data" / "cohort.csv").write_text("id\n1\n")
     (job_dir / "previews").mkdir()
     (job_dir / "previews" / "scan.png.jpg").write_bytes(b"private image")
 
+    skill = Skill(name="QC", category="lab", slug="qc", content="Check cohort labels.")
+    agent = CodexAgent(AgentConfig(job_dir=job_dir), StubCodexProvider())
+    digest = materialize(job_dir, agent.backend.value, [skill], agent._write_skill)
+    job.version_info = {ANCHOR: digest}
+    db_session.add(
+        AnalysisLog(
+            job_id=job.id,
+            iteration=1,
+            step_number=1,
+            action_type="execute_code",
+            success=True,
+            description="Inspect the fixture",
+        )
+    )
+    await db_session.commit()
+    await enable_rls(db_session)
+
     with patch("openscientist.web_app.get_job_manager", return_value=_manager(tmp_path)):
         async with AsyncClient(
             transport=ASGITransport(app=_api_app(db_session, test_user2)), base_url="http://test"
         ) as client:
+            detail = await client.get(f"/api/v1/jobs/{job.id}")
+            assert detail.status_code == 200
+            assert detail.json()["recorded_executor_calls"] == {"successful": 1, "failed": 0}
             response = await client.get(f"/api/v1/jobs/{job.id}/artifacts")
 
     assert response.status_code == 200, response.text
     with zipfile.ZipFile(io.BytesIO(response.content)) as zf:
+        _assert_crate_matches_download(zf)
+        assert json.loads(zf.read(VERIFICATION))["status"] == "verified"
+        manifest = json.loads(zf.read(MANIFEST))
+        assert b"Check cohort labels." in zf.read(manifest["skills"][0]["artifact_path"])
         assert "data/cohort.csv" in zf.namelist()
         assert "previews/scan.png.jpg" in zf.namelist()
 
@@ -442,6 +478,7 @@ async def test_web_artifacts_zip_omits_uploads_for_public_viewers(
                 response = await client.get(f"/web/jobs/{job.id}/artifacts.zip")
             assert response.status_code == 200, response.text
             with zipfile.ZipFile(io.BytesIO(response.content)) as zf:
+                _assert_crate_matches_download(zf)
                 names[label] = set(zf.namelist())
 
     assert "data/cohort.csv" in names["owner"]

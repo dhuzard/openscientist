@@ -139,6 +139,8 @@ class AgentConfig:
     # The agent plans research and runs none, so its workspace gets no
     # discovery instructions and no skills.
     planner: bool = False
+    # Discovery and report regeneration operate on a persisted job row.
+    verify_job_skills: bool = False
 
 
 def _resolve_bin(env_name: str, binary: str) -> str:
@@ -293,33 +295,55 @@ class AbstractAgent[P: Provider](abc.ABC):
         ``super()``."""
         if self.skills_subdir is None or self._config.planner:
             return
+        from openscientist.database.models import Job
         from openscientist.database.session import async_session_local
         from openscientist.prompts import get_enabled_skills
+        from openscientist.skill_provenance import (
+            ANCHOR,
+            EXPECTED,
+            materialize,
+            read_snapshot,
+            refresh_legacy_skills,
+        )
 
+        job_dir = self._config.job_dir
+        verification_required = self._config.verify_job_skills
         try:
             async with async_session_local() as session:
+                job = None
+                if self._config.verify_job_skills:
+                    from uuid import UUID
+
+                    job = await session.get(Job, UUID(job_dir.name), with_for_update=True)
+                    if job is None:
+                        raise ValueError(f"Missing job for skill materialization: {job_dir.name}")
+                info = (job.version_info or {}) if job is not None else {}
+                # Old jobs refreshed their skills best effort and have no historical snapshot.
+                verification_required = bool(info.get(EXPECTED) or info.get(ANCHOR))
+                if digest := info.get(ANCHOR):
+                    read_snapshot(job_dir, job_dir.name, digest, self.backend.value)
+                    return
                 skills = await get_enabled_skills(session)
-        except Exception as e:
-            logger.warning("Failed to load enabled skills: %s", e)
-            return
-        chosen = self._config.skill_keys
-        if chosen is not None:
-            skills = [
-                skill
-                for skill in skills
-                if skill.category == WORKFLOW_CATEGORY
-                or f"{skill.category}--{skill.slug}" in chosen
-            ]
-        if not skills:
-            logger.info("No enabled skills to write")
-            return
-        skills_root = self._config.job_dir / self.skills_subdir
-        try:
-            for skill in skills:
-                self._write_skill(skills_root, skill)
-            logger.info("Wrote %d skill files to %s", len(skills), skills_root)
-        except Exception as e:
-            logger.warning("Failed to write skills to %s: %s", skills_root, e)
+                chosen = self._config.skill_keys
+                if chosen is not None:
+                    skills = [
+                        skill
+                        for skill in skills
+                        if skill.category == WORKFLOW_CATEGORY
+                        or f"{skill.category}--{skill.slug}" in chosen
+                    ]
+                if job is not None and info.get(EXPECTED):
+                    digest = materialize(
+                        job_dir, self.backend.value, skills, self._write_skill, chosen
+                    )
+                    job.version_info = {**info, ANCHOR: digest}
+                    await session.commit()
+                else:
+                    refresh_legacy_skills(job_dir, self.backend.value, skills, self._write_skill)
+        except Exception as exc:
+            if verification_required:
+                raise
+            logger.warning("Failed to prepare workspace skills: %s", exc)
 
     def _write_skill(self, skills_root: Path, skill: Skill) -> None:
         """Write one skill as ``<skills_root>/<name>/SKILL.md``, the Agent Skills layout

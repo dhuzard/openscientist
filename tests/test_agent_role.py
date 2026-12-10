@@ -167,6 +167,32 @@ async def login(login_url: str) -> AsyncGenerator[asyncpg.Connection, None]:
 
 
 @pytest.mark.asyncio
+async def test_job_login_can_record_and_reopen_its_skill_snapshot(
+    jobs: _Jobs, test_engine: AsyncEngine, container_database: object, tmp_path: Path
+) -> None:
+    from openscientist.agent.base import AgentConfig
+    from openscientist.agent.codex_agent import CodexAgent
+    from openscientist.skill_provenance import ANCHOR, EXPECTED, MANIFEST
+    from tests.helpers import StubCodexProvider
+
+    async with AsyncSession(test_engine) as session:
+        job = await session.get(Job, jobs.own)
+        assert job is not None
+        job.version_info = {EXPECTED: "true"}
+        await session.commit()
+    job_dir = tmp_path / str(jobs.own)
+    job_dir.mkdir()
+    agent = CodexAgent(AgentConfig(job_dir=job_dir, verify_job_skills=True), StubCodexProvider())
+    await agent.prepare_job_workspace()
+    before = (job_dir / MANIFEST).read_bytes()
+    await agent.prepare_job_workspace()
+    assert (job_dir / MANIFEST).read_bytes() == before
+    async with AsyncSession(test_engine) as session:
+        job = await session.get(Job, jobs.own)
+        assert job and job.version_info and job.version_info[ANCHOR]
+
+
+@pytest.mark.asyncio
 async def test_a_job_can_have_a_login_per_container(
     login: asyncpg.Connection, jobs: _Jobs, test_engine: AsyncEngine, test_database_url: str
 ) -> None:

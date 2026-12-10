@@ -15,6 +15,16 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
 from openscientist.job_files import JobFile, JobFileError, open_job_file, try_open_job_file
+from openscientist.skill_provenance import (
+    ANCHOR,
+    ARCHIVE_FILES,
+    EXPECTED,
+    MANIFEST,
+    ROOTS,
+    STAGING_PREFIX,
+    VERIFICATION,
+    archive_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +77,11 @@ MAX_ARTIFACT_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB
 def _shown_dir(dir_path: Path) -> bool:
     """Whether a directory of a job may hold artifacts. Linked directories are
     never followed, since they could lead outside the job directory."""
-    return dir_path.name not in _EXCLUDE_DIRS and not dir_path.is_symlink()
+    return (
+        dir_path.name not in _EXCLUDE_DIRS
+        and not dir_path.name.startswith(STAGING_PREFIX)
+        and not dir_path.is_symlink()
+    )
 
 
 def _shown_file(file_path: Path) -> bool:
@@ -123,6 +137,13 @@ def _artifact_allowed(parts: tuple[str, ...], public_reader: bool) -> bool:
     """Whether the parts name a file the artifacts ZIP may ship, before any
     file is opened."""
     if not parts or any(part in ("", ".", "..", "/") or "\\" in part for part in parts):
+        return False
+    if (
+        parts[0] in (MANIFEST, VERIFICATION, ARCHIVE_FILES)
+        or parts[0].startswith(f".{MANIFEST}.")
+        or "/".join(parts[:2]) in ROOTS.values()
+        or any(part.startswith(STAGING_PREFIX) for part in parts)
+    ):
         return False
     if parts in ((PROVENANCE_FILE,), (CRATE_FILE,)):
         return False
@@ -311,6 +332,13 @@ def create_artifacts_zip_file(
             excluded_paths=excluded_paths,
             public_reader=public_reader,
         )
+        # Source locations and rendered instructions belong to direct collaborators.
+        if (
+            not public_reader
+            and version_info
+            and (ANCHOR in version_info or EXPECTED in version_info)
+        ):
+            written += archive_snapshot(zip_file, job_dir, job_id, version_info.get(ANCHOR))
         if version_info:
             zip_file.writestr(
                 PROVENANCE_FILE, json.dumps(version_info, indent=2, sort_keys=True) + "\n"

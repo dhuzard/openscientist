@@ -149,6 +149,7 @@ def _build_agent_executor(
         data_files=tuple(data_files or ()),
         tool_server_env=tool_server_env(brief) if brief else {},
         skill_keys=frozenset(brief.skills) if brief else None,
+        verify_job_skills=True,
     )
     return get_agent(config)
 
@@ -390,7 +391,17 @@ async def _build_and_prepare_executor(
     allowed = ("running", "generating_report") if report_only else ("running",)
     if not await update_job_status(job_dir, status, allowed_from=allowed):
         raise _DiscoveryCancelledError(f"Job {job_dir.name} is no longer running")
-    await executor.prepare_job_workspace(use_hypotheses=use_hypotheses)
+    try:
+        await executor.prepare_job_workspace(use_hypotheses=use_hypotheses)
+    except Exception:
+        await executor.shutdown()
+        await update_job_status(
+            job_dir,
+            "failed",
+            error_message="Workspace preparation failed; see the agent log.",
+            allowed_from=(status,),
+        )
+        raise
     # Resolve the model's context window once per job, off the event loop (the
     # Ollama probe is blocking I/O). Cached on the agent for the report budget.
     await executor.warm_model_profile()

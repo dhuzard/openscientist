@@ -83,7 +83,7 @@ class SkillParser:
 
     def parse_file(self, path: Path) -> ParsedSkill:
         """Parse a skill markdown file."""
-        content = path.read_text(encoding="utf-8")
+        content = path.read_bytes().decode("utf-8")
         return self.parse_content(content, str(path))
 
     def parse_content(self, content: str, source_path: str) -> ParsedSkill:
@@ -356,7 +356,7 @@ class GitHubSkillIngester(BaseSkillIngester):
         skill_files = await self.fetch_skill_files_from_archive(
             owner,
             repo,
-            branch,
+            commit_sha,
             source.skills_path,
         )
 
