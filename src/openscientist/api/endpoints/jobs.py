@@ -32,7 +32,7 @@ from openscientist.admin_settings import costs_visible, current_admin_settings, 
 from openscientist.api.auth import get_current_user_from_api_key
 from openscientist.api.utils import parse_uuid
 from openscientist.artifact_packager import create_artifacts_zip_file
-from openscientist.database.models import Administrator, Job, User
+from openscientist.database.models import Administrator, AnalysisLog, Job, User
 from openscientist.database.rls import set_current_user
 from openscientist.database.session import get_session
 from openscientist.file_loader import FileTooBigError, validate_uploaded_file
@@ -171,8 +171,18 @@ class IterationLimitResponse(BaseModel):
     max_iterations: int
 
 
+class RecordedExecutorCalls(BaseModel):
+    successful: int
+    failed: int
+
+
 class JobDetailResponse(JobResponse):
     """Detailed response for a single job."""
+
+    recorded_executor_calls: RecordedExecutorCalls = Field(
+        description="Recorded execute_code outcomes for this job. Zero means no matching log rows. "
+        "These counts do not establish which inputs contributed to a result."
+    )
 
     investigation_mode: str | None = Field(None, description="Investigation mode")
     result_summary: str | None = Field(None, description="Final result summary")
@@ -283,10 +293,20 @@ def _job_to_response(job: Job, show_costs: bool) -> JobResponse:
     return JobResponse(**_job_response_fields(job, show_costs))
 
 
-def _job_to_detail_response(job: Job, show_costs: bool) -> JobDetailResponse:
-    """Convert Job model to JobDetailResponse."""
+async def _job_to_detail_response(job: Job, session: AsyncSession, user: User) -> JobDetailResponse:
+    """Convert a visible job to its detailed response for the current viewer."""
+    show_costs = await _viewer_costs_visible(session, user)
+    successful, failed = (
+        await session.execute(
+            select(
+                func.count().filter(AnalysisLog.success.is_(True)),
+                func.count().filter(AnalysisLog.success.is_(False)),
+            ).where(AnalysisLog.job_id == job.id, AnalysisLog.action_type == "execute_code")
+        )
+    ).one()
     return JobDetailResponse(
         **_job_response_fields(job, show_costs),
+        recorded_executor_calls=RecordedExecutorCalls(successful=successful, failed=failed),
         investigation_mode=job.investigation_mode,
         result_summary=job.result_summary,
         error_message=job.error_message if show_costs else hide_cost_amounts(job.error_message),
@@ -619,7 +639,7 @@ async def get_job(
             detail="Job not found or access denied",
         )
 
-    response = _job_to_detail_response(job, await _viewer_costs_visible(session, user))
+    response = await _job_to_detail_response(job, session, user)
     # A run names its plan only to a viewer who can open the plan, as its page does.
     if job.parent_job_id is not None and (
         (await session.execute(select(Job.id).where(Job.id == job.parent_job_id))).first() is None
@@ -778,7 +798,7 @@ async def update_job_visibility(
         not_owned_detail="Only the job owner can change its visibility",
     )
     logger.info("Set job %s is_public=%s for user %s", job.id, job.is_public, user.email)
-    return _job_to_detail_response(job, await _viewer_costs_visible(session, user))
+    return await _job_to_detail_response(job, session, user)
 
 
 @router.get("/{job_id}/report")

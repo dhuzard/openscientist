@@ -23,7 +23,7 @@ from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openscientist.api.auth import hash_secret
-from openscientist.database.models import Administrator, APIKey, Job, JobShare, User
+from openscientist.database.models import Administrator, AnalysisLog, APIKey, Job, JobShare, User
 from openscientist.database.rls import use_app_role
 from openscientist.exceptions import FileTooBigError
 from tests.admin_row import reset_admin_settings_row, set_admin_settings_row
@@ -550,6 +550,60 @@ class TestJobEndpoints:
         assert data["research_question"] == "Test API Job"
         assert data["status"] == "pending"
         assert data["stop_note"] == "Job cost limit of $5.00 reached: the job has spent $5.00."
+
+        assert data["recorded_executor_calls"] == {"successful": 0, "failed": 0}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("access", ["owner", "shared", "public", "private"])
+    async def test_recorded_executor_calls(
+        self,
+        db_session: AsyncSession,
+        test_user_db: User,
+        test_user2_db: User,
+        test_job_db: Job,
+        completed_job_db: Job,
+        access: str,
+    ):
+        test_job_db.is_public = access == "public"
+        if access == "shared":
+            db_session.add(
+                JobShare(
+                    job_id=test_job_db.id,
+                    shared_with_user_id=test_user2_db.id,
+                    permission_level="view",
+                )
+            )
+        # The second job is visible to the owner, but its calls belong only to it.
+        for step, (job, action, success) in enumerate(
+            [
+                (test_job_db, "execute_code", True),
+                (test_job_db, "execute_code", True),
+                (test_job_db, "execute_code", False),
+                (test_job_db, "search_pubmed", True),
+                (completed_job_db, "execute_code", False),
+            ],
+            start=1,
+        ):
+            db_session.add(
+                AnalysisLog(
+                    job_id=job.id,
+                    iteration=1,
+                    step_number=step,
+                    action_type=action,
+                    success=success,
+                    description=action,
+                )
+            )
+        await db_session.commit()
+        viewer = test_user_db if access == "owner" else test_user2_db
+        app = _build_authenticated_app(db_session, viewer)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get(f"/api/v1/jobs/{test_job_db.id}")
+        if access == "private":
+            assert response.status_code == 404
+        else:
+            assert response.status_code == 200
+            assert response.json()["recorded_executor_calls"] == {"successful": 2, "failed": 1}
 
     @pytest.mark.asyncio
     async def test_get_job_detail_reads_research_metadata_from_database(
