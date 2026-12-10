@@ -84,7 +84,7 @@ async def test_legacy_default_source_repairs_path_and_clears_sha(
     def github_response(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/commits/main"):
             return httpx.Response(200, json={"sha": RECORDED_SHA})
-        if request.url.path.endswith("/tarball/main"):
+        if request.url.path.endswith(f"/tarball/{RECORDED_SHA}"):
             return httpx.Response(200, content=archive)
         return httpx.Response(404)
 
