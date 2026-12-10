@@ -15,6 +15,7 @@ class TestAnthropicProviderValidation:
         mock_settings = MagicMock()
         mock_settings.provider.anthropic_api_key = None
         mock_settings.provider.claude_code_oauth_token = None
+        mock_settings.provider.omp_auth_host_path = None
         mock_settings.provider.model = "claude-sonnet-4-6"
         with (
             patch("openscientist.providers.anthropic.get_settings", return_value=mock_settings),
@@ -102,11 +103,13 @@ def _mock_settings(
     *,
     api_key: str | None = "sk-ant-test-key",
     oauth: str | None = None,
+    vault: str | None = None,
     model: str | None = "claude-sonnet-4-6",
 ) -> MagicMock:
     mock_settings = MagicMock()
     mock_settings.provider.anthropic_api_key = api_key
     mock_settings.provider.claude_code_oauth_token = oauth
+    mock_settings.provider.omp_auth_host_path = vault
     mock_settings.provider.model = model
     return mock_settings
 
@@ -157,12 +160,13 @@ class TestAnthropicClaudeCompatible:
             provider = AnthropicProvider()
             assert provider.claude_sdk_env() == {"CLAUDE_CODE_OAUTH_TOKEN": "oauth-abc"}
 
-    def test_claude_sdk_env_api_key_wins_when_both_set(self) -> None:
-        """API key takes precedence over an OAuth token when both are present."""
+    def test_api_key_and_oauth_token_together_are_refused(self) -> None:
         settings = _mock_settings(api_key="sk-ant-both", oauth="oauth-both")
-        with patch("openscientist.providers.anthropic.get_settings", return_value=settings):
-            provider = AnthropicProvider()
-            assert provider.claude_sdk_env() == {"ANTHROPIC_API_KEY": "sk-ant-both"}
+        with (
+            patch("openscientist.providers.anthropic.get_settings", return_value=settings),
+            pytest.raises(ValueError, match="ANTHROPIC_API_KEY and CLAUDE_CODE_OAUTH_TOKEN"),
+        ):
+            AnthropicProvider()
 
     def test_claude_sdk_env_empty_when_neither_set(self) -> None:
         # Construct with a valid config, then re-point settings to unset both.
@@ -176,13 +180,11 @@ class TestAnthropicClaudeCompatible:
 
     def test_claude_model_name_uses_configured_model(self) -> None:
         settings = _mock_settings(model="claude-custom-model")
-        with patch("openscientist.providers.anthropic.get_settings", return_value=settings):
+        with (
+            patch("openscientist.providers.anthropic.get_settings", return_value=settings),
+            patch("openscientist.providers.base.get_settings", return_value=settings),
+        ):
             assert AnthropicProvider().claude_model_name() == "claude-custom-model"
-
-    def test_claude_model_name_falls_back_to_default(self) -> None:
-        settings = _mock_settings(model=None)
-        with patch("openscientist.providers.anthropic.get_settings", return_value=settings):
-            assert AnthropicProvider().claude_model_name() == "claude-sonnet-4-20250514"
 
 
 class TestAnthropicGetCostInfo:
@@ -199,7 +201,7 @@ class TestAnthropicGetCostInfo:
             cost = provider.get_cost_info()
 
         assert cost.provider_name == "Anthropic"
-        assert cost.total_spend_usd is None
+        assert cost.month_spend_usd is None
         assert cost.recent_spend_usd is None
         assert cost.recent_period_hours == 24
 
@@ -214,3 +216,19 @@ class TestAnthropicGetCostInfo:
             cost = provider.get_cost_info(lookback_hours=48)
 
         assert cost.recent_period_hours == 48
+
+
+def test_airgap_posture_is_unsupported_without_credentials() -> None:
+    """Without any credential the provider cannot be routed through the proxy."""
+    from types import SimpleNamespace
+
+    from openscientist.providers.base import AirgapEgress
+
+    posture = AnthropicProvider.airgap_posture(
+        SimpleNamespace(
+            anthropic_api_key=None,
+            claude_code_oauth_token=None,
+            omp_auth_host_path=None,
+        )  # type: ignore[arg-type]
+    )
+    assert posture.mode is AirgapEgress.UNSUPPORTED

@@ -1,17 +1,24 @@
 """
-JobContainerRunner — launches and manages per-job Docker containers.
+JobContainerRunner — launches and manages per-job agent containers through the
+container launcher.
 
 Each agent job runs in its own ephemeral Docker container for security
-isolation.  The container:
+isolation. The container:
 - Runs the openscientist-agent image (contains claude-agent-sdk + Node.js)
 - Mounts the job directory as /agent/jobs/<job_id>
 - Receives provider credentials via env vars
-- Communicates status back to the web server via PostgreSQL only
+- Communicates status back to the web server via PostgreSQL only, through its
+  own database login (see ``db_login``)
+
+The web holds no Docker client: every container operation goes through the
+launcher, the only holder of the Docker socket, which builds the container
+from its agent template and answers a uniform 404 for anything it did not
+create itself.
 
 Usage::
 
     runner = JobContainerRunner()
-    container = runner.launch(job_id, job_dir)
+    handle = runner.launch(job_id, job_dir)
     # ... later ...
     runner.cleanup(job_id)
 """
@@ -20,47 +27,89 @@ from __future__ import annotations
 
 import logging
 import os
+import time
+from collections.abc import Mapping
+from enum import Enum
 from pathlib import Path
-from typing import Any, cast
 
-import docker
-from docker import errors as docker_errors
+from openscientist.admin_settings import AdminSettingsValues, current_admin_settings_sync
+from openscientist.artifact_packager import AGENT_CONTAINER_LOG_FILE
+from openscientist.database.retry import CONTAINER_DB_RETRY_SECONDS
+from openscientist.exceptions import MissingImageError
 from openscientist.exec_broker_client import (
     EXEC_BROKER_URL_ENV,
     EXEC_TOKEN_ENV,
+    EXECUTOR_TIMEOUT_ENV,
     container_broker_base_url,
 )
-from openscientist.job_container.secrets import (
-    derive_job_secret,
-    make_exec_placeholder,
-    make_job_placeholder,
+from openscientist.job_container.db_login import (
+    AGENT_LOGIN_LABEL,
+    close_agent_login,
+    open_agent_login,
 )
-from openscientist.job_container.utils import resolve_docker_network, to_host_path
+from openscientist.job_container.launcher_client import (
+    ContainerEntry,
+    CreateAgentResponse,
+    LauncherClient,
+    LauncherError,
+    LauncherImageMissingError,
+    LauncherNotFoundError,
+    LauncherStorageError,
+)
+from openscientist.job_container.run_home import (
+    RUN_HOME_LABEL,
+    create_run_home,
+    remove_run_home,
+)
+from openscientist.job_container.secrets import (
+    RunCredentials,
+    RunKind,
+    derive_job_secret,
+    held_run_roles,
+    held_run_roles_of,
+    issue_run_credentials,
+)
+from openscientist.job_container.utils import HostPathSettings, to_container_path, to_host_path
+from openscientist.job_files import write_job_file
 from openscientist.llm_proxy import container_proxy_base_url
 from openscientist.providers import get_provider
 from openscientist.settings import Settings, get_settings
-from openscientist.version import SHORT_COMMIT_LENGTH
 
 logger = logging.getLogger(__name__)
 
+#: Seconds a stopped agent gets, after SIGTERM, to write the cost of the
+#: iteration in progress before the launcher's stop turns into a kill.
+_STOP_GRACE_SECONDS = 10
+
+#: Seconds between the tries of a teardown's container lookup while the
+#: launcher call fails, about three seconds in all.
+_LOOKUP_RETRY_DELAYS = (1.0, 2.0)
+
+#: The kinds of run an agent container does, the ones a job's teardown ends.
+_AGENT_RUN_KINDS: tuple[RunKind, ...] = ("discovery", "report")
+
 AGENT_APP_DIR = "/agent"
-AGENT_GCP_CREDENTIALS_PATH = f"{AGENT_APP_DIR}/gcp-credentials.json"
+
+
+class ContainerGone(Enum):
+    """The answer of :meth:`JobContainerRunner.get_exit_code` when the launcher
+    has no agent container for the job."""
+
+    GONE = "gone"
 
 
 class JobContainerRunner:
-    """Launches and stops per-job agent containers."""
+    """Launches and stops per-job agent containers through the launcher."""
 
     def __init__(self) -> None:
-        self._docker: docker.DockerClient = docker.from_env()
+        self._client: LauncherClient | None = None
 
-    @staticmethod
-    def _is_not_found_error(error: Exception) -> bool:
-        """Return True when Docker reports that a container no longer exists."""
-        return isinstance(error, docker_errors.NotFound)
-
-    def _get_network(self, configured_network: str | None) -> str:
-        """Resolve the Docker network for agent containers."""
-        return resolve_docker_network(self._docker, configured_network)
+    @property
+    def client(self) -> LauncherClient:
+        """The launcher client, built on first use."""
+        if self._client is None:
+            self._client = LauncherClient()
+        return self._client
 
     @staticmethod
     def _build_container_environment(
@@ -69,6 +118,10 @@ class JobContainerRunner:
         job_id: str,
         job_mount: str,
         provider_env: dict[str, str],
+        database_url: str,
+        exec_token: str,
+        airgapped: bool,
+        executor_timeout_seconds: int,
         run_mode: str = "discovery",
     ) -> dict[str, str]:
         """Build the environment variables for the agent container."""
@@ -77,11 +130,15 @@ class JobContainerRunner:
         env: dict[str, str] = {
             "JOB_ID": job_id,
             "JOB_DIR": job_mount,
-            "DATABASE_URL": settings.database.effective_database_url,
+            # The container's own login, never the web's.
+            "DATABASE_URL": database_url,
+            # A short database outage should not end the job.
+            "OPENSCIENTIST_DB_CONNECT_RETRY_SECONDS": str(CONTAINER_DB_RETRY_SECONDS),
             "OPENSCIENTIST_SECRET_KEY": derive_job_secret(settings.secret_key, job_id),
-            # Per-job execution credential the broker verifies, plus the broker URL.
-            EXEC_TOKEN_ENV: make_exec_placeholder(settings.secret_key, job_id),
+            # This run's execution credential the broker verifies, plus the broker URL.
+            EXEC_TOKEN_ENV: exec_token,
             EXEC_BROKER_URL_ENV: container_broker_base_url(),
+            EXECUTOR_TIMEOUT_ENV: str(executor_timeout_seconds),
             **provider_env,
         }
         # Only set the run-mode override when it diverges from the default so
@@ -99,125 +156,48 @@ class JobContainerRunner:
             env["OPENSCIENTIST_HOST_PROJECT_DIR"] = cs.host_project_dir
             env["OPENSCIENTIST_CONTAINER_APP_DIR"] = AGENT_APP_DIR
         # Air-gapped mode routes the tools subprocess to the local PubMed corpus.
-        if settings.airgap.enabled:
+        if airgapped:
             env["OPENSCIENTIST_AIRGAPPED"] = "1"
         if settings.phenix.phenix_host_path:
             env["PHENIX_PATH"] = "/opt/phenix"
         return env
 
     @staticmethod
-    def _build_container_volumes(
-        settings: Settings,
-        *,
-        job_dir_host: Path,
-        job_mount: str,
-    ) -> dict[str, dict[str, str]]:
-        """Build the bind mounts for the agent container."""
-        volumes: dict[str, dict[str, str]] = {
-            str(job_dir_host): {"bind": job_mount, "mode": "rw"},
-        }
-        # Mount only the operator-provided host creds. google_application_credentials
-        # is the container-internal path (Dockerfile ENV), not a valid host source.
-        gcp_host_path = settings.provider.gcp_credentials_host_path
-        if gcp_host_path:
-            volumes[str(gcp_host_path)] = {
-                "bind": AGENT_GCP_CREDENTIALS_PATH,
-                "mode": "ro",
-            }
-        phenix_host = settings.phenix.phenix_host_path
-        if phenix_host:
-            volumes[str(Path(phenix_host).expanduser().resolve())] = {
-                "bind": "/opt/phenix",
-                "mode": "ro",
-            }
-        return volumes
-
-    @staticmethod
-    def _agent_runtime_settings(
-        settings: Settings,
-    ) -> tuple[str | None, str, float, str | None]:
-        """Return network, memory, CPU, and platform settings for the agent."""
-        container_settings = settings.container
-        if hasattr(container_settings, "model_dump"):
-            config = container_settings.model_dump()
-        else:
-            config = vars(container_settings)
-        return (
-            cast(str | None, config["agent_network"]),
-            cast(str, config["agent_memory"]),
-            cast(float, config["agent_cpu"]),
-            cast(str | None, config["agent_platform"]),
-        )
-
-    @staticmethod
-    def _build_launch_configuration(
-        settings: Settings,
-        *,
-        job_id: str,
-        job_dir_host: Path,
-        run_mode: str = "discovery",
-    ) -> tuple[
-        dict[str, str],
-        dict[str, dict[str, str]],
-        str | None,
-        str,
-        float,
-        str | None,
-    ]:
-        """Build the environment, mounts, and runtime settings for launch()."""
-        agent_network, agent_memory, agent_cpu, agent_platform = (
-            JobContainerRunner._agent_runtime_settings(settings)
-        )
-        job_mount = f"{AGENT_APP_DIR}/jobs/{job_id}"
+    def _provider_environment(settings: Settings, credentials: RunCredentials) -> dict[str, str]:
+        """The provider's env for the container, plus the self-hosted window."""
         provider = get_provider()
-        # Mount and advertise the GCP creds only when the operator gives a host
-        # path, so the provider never emits a creds file that was not mounted.
-        gcp_credentials_container_path = (
-            AGENT_GCP_CREDENTIALS_PATH if settings.provider.gcp_credentials_host_path else None
-        )
-        provider_env = provider.proxied_container_env(
+        routing_error = provider.prelaunch_routing_error()
+        if routing_error is not None:
+            raise RuntimeError(routing_error)
+        env = provider.proxied_container_env(
             proxy_base_url=container_proxy_base_url(),
-            placeholder=make_job_placeholder(settings.secret_key, job_id),
-            gcp_credentials_container_path=gcp_credentials_container_path,
+            placeholder=credentials.llm_placeholder,
         )
         # Resolve a self-hosted model's window app-side and pass it in, since the
         # proxied container cannot probe a root path like llama.cpp's /props.
-        provider_env.update(provider.prelaunch_model_context_env())
-        env = JobContainerRunner._build_container_environment(
-            settings,
-            job_id=job_id,
-            job_mount=job_mount,
-            provider_env=provider_env,
-            run_mode=run_mode,
-        )
-        volumes = JobContainerRunner._build_container_volumes(
-            settings, job_dir_host=job_dir_host, job_mount=job_mount
-        )
-        return env, volumes, agent_network, agent_memory, agent_cpu, agent_platform
+        env.update(provider.prelaunch_model_context_env())
+        return env
 
     @staticmethod
-    def _airgap_firewall_config(
-        settings: Settings,
-    ) -> tuple[list[str] | None, str | None, list[str] | None, dict[str, str]]:
-        """Firewall launch overrides (cap_add, user, entrypoint, extra_env) for
-        air-gapped mode, or neutral values when off."""
-        if not settings.airgap.enabled:
-            return None, None, None, {}
+    def _egress_allow(settings: Settings, airgapped: bool) -> list[str]:
+        """The structured host:port entries the launcher formats into the
+        firewall allow list."""
         from openscientist.job_container.egress import (
             derive_egress_allowlist,
-            format_egress_allowlist,
+            derive_restricted_egress_allowlist,
         )
 
-        posture = get_provider().airgap_egress()
-        allow = format_egress_allowlist(derive_egress_allowlist(settings, posture))
-        return (
-            ["NET_ADMIN"],
-            "root",
-            ["/agent-firewall-entrypoint.sh"],
-            {"OPENSCIENTIST_FIREWALL_ALLOW": allow},
-        )
+        if airgapped:
+            posture = get_provider().airgap_egress()
+            entries = derive_egress_allowlist(settings, posture)
+        else:
+            # The agent logs in to Postgres, so its allow-list keeps it.
+            entries = derive_restricted_egress_allowlist(settings)
+        return [f"{host}:{port}" for host, port in entries]
 
-    def launch(self, job_id: str, job_dir: Path, *, run_mode: str = "discovery") -> Any:
+    def launch(
+        self, job_id: str, job_dir: Path, *, run_mode: str = "discovery"
+    ) -> CreateAgentResponse:
         """
         Launch an agent container for the given job.
 
@@ -226,26 +206,26 @@ class JobContainerRunner:
         run_mode is "report_only".
 
         Args:
-            job_id: Job UUID string (used for container name + labels)
-            job_dir: Absolute host path to the job directory
+            job_id: Job UUID string
+            job_dir: Absolute path to the job directory on the web's side
             run_mode: "discovery" (full loop) or "report_only" (report phase
                 only, against the already-persisted findings)
 
         Returns:
-            docker.models.containers.Container object
+            The launcher's handle of the created container: id, short_id,
+            name and status
 
         Raises:
-            RuntimeError: If Docker is unavailable or launch fails
+            MissingImageError: If the launcher's agent image is not on the host
         """
-        container = self._start_agent_container(
+        handle, _ = self._start_agent_container(
             job_id=job_id,
             job_dir=job_dir,
             run_mode=run_mode,
-            name=f"openscientist-agent-{job_id[:SHORT_COMMIT_LENGTH]}",
-            container_type="agent",
+            lifetime_seconds=current_admin_settings_sync().agent_timeout_seconds,
         )
-        logger.info("Launched agent container %s for job %s", container.short_id, job_id)
-        return container
+        logger.info("Launched agent container %s for job %s", handle["short_id"], job_id)
+        return handle
 
     def _start_agent_container(
         self,
@@ -253,172 +233,383 @@ class JobContainerRunner:
         job_id: str,
         job_dir: Path,
         run_mode: str,
-        name: str,
-        container_type: str,
-    ) -> Any:
-        """Build the hardened launch config and start a detached agent container.
-        Shared by discovery/report launches and one-off chat turns."""
-        settings: Settings = get_settings()
-        cs = settings.container
+        lifetime_seconds: int,
+        chat_turn: str | None = None,
+    ) -> tuple[CreateAgentResponse, dict[str, str]]:
+        """Create one agent or chat container through the launcher, and return
+        its handle with the labels the launcher will set on it.
 
-        # Translate job_dir to a host-absolute path: resolve first so a relative
-        # path becomes container-absolute, then map to the host (Docker bind
-        # mounts require host-absolute paths).
+        The container gets a database login of its own, created here and named
+        in its labels, so whoever removes the container can drop the login. A
+        harness with a home gets one for this run alone, outside the job
+        directory, named in the labels too, and removed with the login."""
+        settings: Settings = get_settings()
+        admin = current_admin_settings_sync()
+
+        # The launcher derives the job mount from the job id alone and
+        # validates it against the host's jobs root.
         job_dir_resolved = job_dir.resolve()
-        # Host-side pre-launch prep is the agent backend's concern.
         from openscientist.agent.factory import agent_class_for_provider_id
 
-        agent_class_for_provider_id(settings.provider.provider_id).provision_host_prelaunch(
-            settings, job_dir_resolved
-        )
-        job_dir_host = to_host_path(job_dir_resolved, cs)
-        env, volumes, agent_network, agent_memory, agent_cpu, agent_platform = (
-            self._build_launch_configuration(
-                settings,
-                job_id=job_id,
-                job_dir_host=job_dir_host,
-                run_mode=run_mode,
+        agent_class = agent_class_for_provider_id(settings.provider.provider_id)
+        login = open_agent_login(job_id, lifetime_seconds=lifetime_seconds)
+        run_home: Path | None = None
+        try:
+            if agent_class.RUN_HOME:
+                run_home = create_run_home(job_dir_resolved.parent, login.role)
+                agent_class.provision_run_home(settings, run_home)
+            # Ended with the login, when the container goes. The kind records
+            # the run's work so the proxy can attribute its forwarded calls,
+            # and the posture is the one this run's firewall is built with.
+            run_kind: RunKind = (
+                "chat"
+                if run_mode == "chat"
+                else "report"
+                if run_mode == "report_only"
+                else "discovery"
             )
-        )
-        network = self._get_network(agent_network)
-        cap_add, run_user, entrypoint, firewall_env = self._airgap_firewall_config(settings)
-        env.update(firewall_env)
+            credentials = issue_run_credentials(
+                job_id, login.role, run_kind, airgapped=admin.airgapped
+            )
+            handle, labels = self._run_container(
+                settings,
+                admin,
+                job_id=job_id,
+                run_mode=run_mode,
+                lifetime_seconds=lifetime_seconds,
+                chat_turn=chat_turn,
+                database_url=login.database_url,
+                login_role=login.role,
+                credentials=credentials,
+                run_home=run_home,
+            )
+            return handle, labels
+        except BaseException:
+            if run_home is not None:
+                remove_run_home(run_home)
+            close_agent_login(login.role)
+            raise
 
-        return self._docker.containers.run(
-            image=cs.agent_image,
-            name=name,
-            detach=True,
-            remove=False,
-            environment=env,
-            volumes=volumes,
-            network=network,
-            mem_limit=agent_memory,
-            nano_cpus=int(agent_cpu * 1e9),
-            platform=agent_platform or None,
-            security_opt=["no-new-privileges:true"],
-            cap_add=cap_add,
-            user=run_user,
-            entrypoint=entrypoint,
-            # Map host.docker.internal to the host gateway so the container can
-            # reach a model server on the host (e.g. a local Ollama). Harmless
-            # otherwise. On Linux this is not provided by default.
-            extra_hosts={"host.docker.internal": "host-gateway"},
-            labels={
-                "openscientist.job_id": job_id,
-                "openscientist.type": container_type,
-            },
+    def _run_container(
+        self,
+        settings: Settings,
+        admin: AdminSettingsValues,
+        *,
+        job_id: str,
+        run_mode: str,
+        lifetime_seconds: int,
+        chat_turn: str | None,
+        database_url: str,
+        login_role: str,
+        credentials: RunCredentials,
+        run_home: Path | None,
+    ) -> tuple[CreateAgentResponse, dict[str, str]]:
+        """Build the agent request the launcher validates, and create the
+        container from its template. The name, mounts, network and firewall
+        overrides are the launcher's to choose."""
+        cs = settings.container
+        env = self._build_container_environment(
+            settings,
+            job_id=job_id,
+            job_mount=f"{AGENT_APP_DIR}/jobs/{job_id}",
+            provider_env=self._provider_environment(settings, credentials),
+            database_url=database_url,
+            exec_token=credentials.exec_token,
+            airgapped=admin.airgapped,
+            executor_timeout_seconds=admin.executor_timeout_seconds,
+            run_mode=run_mode,
         )
+        labels: dict[str, str] = {
+            "openscientist.job_id": job_id,
+            "openscientist.type": "chat" if run_mode == "chat" else "agent",
+            AGENT_LOGIN_LABEL: login_role,
+        }
+        request: dict[str, object] = {
+            "job_id": job_id,
+            "mode": run_mode,
+            "lifetime_seconds": lifetime_seconds,
+            "env": env,
+            "db_login": login_role,
+            "phenix": bool(settings.phenix.phenix_host_path),
+            "memory_mib": admin.agent_memory_mib,
+            "cpu": admin.agent_cpu,
+            "pids_limit": cs.agent_pids_limit,
+            "airgapped": admin.airgapped,
+        }
+        # The container starts behind the firewall in both postures, so the
+        # launcher always gets the endpoints to keep open.
+        request["egress_allow"] = self._egress_allow(settings, admin.airgapped)
+        if chat_turn is not None:
+            request["chat_turn"] = chat_turn
+        if run_home is not None:
+            host_home = to_host_path(run_home, cs)
+            labels[RUN_HOME_LABEL] = str(host_home)
+            request["run_home"] = {"path": str(host_home)}
+        try:
+            self._remove_stale_agent(job_id, cs)
+            return self.client.create_agent(request), labels
+        except LauncherImageMissingError as error:
+            raise MissingImageError(cs.agent_image) from error
 
-    def run_chat_turn(self, job_id: str, job_dir: Path, *, timeout: int = 300) -> None:
+    def run_chat_turn(
+        self, job_id: str, job_dir: Path, chat_turn: str, *, timeout: int = 300
+    ) -> None:
         """Run one chat turn in an ephemeral hardened container and wait for it.
 
-        Inherits the job launch posture. Prompt and reply cross through files in
-        job_dir, not the database. Raises on timeout or non-zero exit, and the
-        container is always removed."""
-        name = f"openscientist-chat-{job_id[:SHORT_COMMIT_LENGTH]}-{os.urandom(4).hex()}"
-        container = self._start_agent_container(
+        Inherits the job launch posture. Prompt and reply cross through the
+        turn's files in job_dir, not the database. Raises on storage errors,
+        timeout or non-zero exit, and the container is always removed."""
+        handle, labels = self._start_agent_container(
             job_id=job_id,
             job_dir=job_dir,
             run_mode="chat",
-            name=name,
-            container_type="chat",
+            lifetime_seconds=timeout,
+            chat_turn=chat_turn,
         )
+        ref = handle["id"]
         try:
             try:
-                outcome = container.wait(timeout=timeout)
-            except Exception as error:
+                outcome = self.client.wait(ref, timeout_seconds=timeout)
+            except LauncherStorageError:
+                raise
+            except LauncherError as error:
                 raise RuntimeError(f"Chat turn did not finish within {timeout}s") from error
-            exit_code = int(outcome.get("StatusCode", 1)) if isinstance(outcome, dict) else 1
+            if outcome["timeout"]:
+                raise RuntimeError(f"Chat turn did not finish within {timeout}s")
+            exit_code = outcome["exit_code"]
+            if exit_code is None:
+                exit_code = 1
             if exit_code != 0:
-                logs = container.logs(stdout=True, stderr=True).decode("utf-8", errors="replace")
+                logs = self.client.logs(ref)
                 raise RuntimeError(f"Chat container exited with code {exit_code}: {logs[-2000:]}")
         finally:
             try:
-                container.remove(force=True)
-            except docker_errors.APIError as error:
-                if not self._is_not_found_error(error):
-                    logger.warning("Failed to remove chat container %s: %s", name, error)
-
-    def stop(self, job_id: str, timeout: int = 10) -> None:
-        """Stop the container for a job (graceful → SIGKILL)."""
-        container = self._find_container(job_id)
-        if container:
+                # A turn cut at the time limit writes its cost when stopped, so
+                # a forced removal would lose it.
+                self.client.stop(ref, timeout_seconds=_STOP_GRACE_SECONDS)
+            except LauncherNotFoundError:
+                pass
+            except LauncherError as error:
+                logger.warning("Failed to stop chat container %s: %s", handle["name"], error)
             try:
-                container.stop(timeout=timeout)
+                self.client.remove(ref)
+            except LauncherNotFoundError:
+                pass
+            except LauncherError as error:
+                logger.warning("Failed to remove chat container %s: %s", handle["name"], error)
+            self._end_run_of(labels, get_settings().container)
+
+    @staticmethod
+    def _end_run_of(labels: Mapping[str, str], cs: HostPathSettings) -> None:
+        """Remove the run's home and drop its database login, both named in the
+        container's labels. The home is the launcher's host path, so it comes
+        back to the web's side before removal."""
+        home = labels.get(RUN_HOME_LABEL)
+        if home:
+            remove_run_home(to_container_path(Path(home), cs))
+        role = labels.get(AGENT_LOGIN_LABEL)
+        if role:
+            close_agent_login(role)
+
+    def _remove_stale_agent(self, job_id: str, cs: HostPathSettings) -> None:
+        """Remove the exited agent container a missed teardown left holding the
+        job's deterministic name, before the relaunch's container takes it.
+
+        The daemon answers a conflict to the relaunch while the name is in use.
+        The login and run home named in the container's labels are given back
+        with it. A running container is left alone, and the launcher lists only
+        the containers of its own instance."""
+        try:
+            entry = self._find_container(job_id)
+        except LauncherError as error:
+            # The relaunch goes ahead, and its create call answers for the
+            # launcher: a stale container holding the name makes it a conflict.
+            logger.warning("Could not look up a stale agent container of job %s: %s", job_id, error)
+            return
+        if entry is None or entry["status"] not in ("exited", "dead"):
+            return
+        try:
+            self.client.remove(entry["id"])
+        except LauncherNotFoundError:
+            return
+        except LauncherError as error:
+            logger.warning(
+                "Failed to remove the stale agent container of job %s: %s", job_id, error
+            )
+            return
+        logger.info("Removed the stale agent container of job %s", job_id)
+        self._end_run_of(entry["labels"], cs)
+
+    def stop(self, job_id: str, timeout: int = _STOP_GRACE_SECONDS) -> None:
+        """Stop the container for a job (graceful, then a kill).
+
+        Raises the launcher's error when the container could not be looked up."""
+        entry = self._find_container(job_id)
+        if entry:
+            try:
+                self.client.stop(entry["id"], timeout_seconds=timeout)
                 logger.info("Stopped container for job %s", job_id)
-            except docker_errors.APIError as error:
-                if self._is_not_found_error(error):
-                    return
+            except LauncherNotFoundError:
+                return
+            except LauncherError as error:
                 logger.warning("Failed to stop container for job %s: %s", job_id, error)
 
     def cleanup(self, job_id: str, log_dir: Path | None = None) -> None:
-        """Remove the container for a job, optionally saving its logs first."""
-        container = self._find_container(job_id)
-        if container:
-            try:
-                if log_dir is not None:
-                    try:
-                        logs = container.logs(stdout=True, stderr=True).decode(
-                            "utf-8", errors="replace"
-                        )
-                        (log_dir / "agent-container.log").write_text(logs)
-                    except (docker_errors.APIError, OSError) as error:
-                        if not self._is_not_found_error(error):
-                            logger.warning(
-                                "Failed to save container logs for job %s: %s",
-                                job_id,
-                                error,
-                            )
-                container.remove(force=True)
-                logger.info("Removed container for job %s", job_id)
-            except docker_errors.APIError as error:
-                if self._is_not_found_error(error):
-                    return
-                logger.warning("Failed to remove container for job %s: %s", job_id, error)
+        """Stop the container for a job, giving it the same grace as :meth:`stop`,
+        then save its logs if asked, remove it and drop its database login.
 
-    def get_exit_code(self, job_id: str) -> int | None:
-        """
-        Return the exit code of the agent container if it has stopped, else None.
-
-        Returns None if the container is still running or cannot be found.
-        """
-        container = self._find_container(job_id)
-        if container is None:
-            return None
+        When the launcher cannot be asked even after a few tries, the logins of
+        the job's agent runs this process holds are dropped all the same, and
+        the login reaper removes the container once the launcher answers."""
         try:
-            container.reload()
-            if container.status in ("exited", "dead"):
-                exit_code = container.attrs.get("State", {}).get("ExitCode")
-                if isinstance(exit_code, int):
-                    return exit_code
-                if exit_code is not None:
-                    try:
-                        return int(exit_code)
-                    except (TypeError, ValueError):
-                        logger.warning(
-                            "Unexpected non-integer exit code for job %s: %r",
-                            job_id,
-                            exit_code,
-                        )
-        except docker_errors.APIError as error:
-            if self._is_not_found_error(error):
-                return None
-            logger.warning("Failed to get exit code for job %s: %s", job_id, error)
-        return None
-
-    def _find_container(self, job_id: str) -> Any | None:
-        """Find the agent container for a job by labels."""
-        try:
-            containers = self._docker.containers.list(
-                all=True,
-                filters={
-                    "label": [
-                        f"openscientist.job_id={job_id}",
-                        "openscientist.type=agent",
-                    ]
-                },
+            entry = self._find_container_retrying(job_id)
+        except LauncherError as error:
+            logger.error(
+                "Could not look up the agent container of job %s, so it is left to "
+                "the login reaper: %s",
+                job_id,
+                error,
             )
-            return containers[0] if containers else None
-        except docker_errors.DockerException as error:
+            for role in held_run_roles_of(job_id, _AGENT_RUN_KINDS):
+                close_agent_login(role)
+            return
+        if entry:
+            self._tear_down(entry, log_dir)
+
+    def _tear_down(self, entry: ContainerEntry, log_dir: Path | None = None) -> None:
+        """Stop one agent or chat container with grace, save its logs if asked,
+        remove it and end its run."""
+        job_id = entry["labels"].get("openscientist.job_id")
+        try:
+            # The agent writes the cost of the iteration in progress when it
+            # is stopped, so a forced removal would lose it.
+            try:
+                self.client.stop(entry["id"], timeout_seconds=_STOP_GRACE_SECONDS)
+            except LauncherNotFoundError:
+                pass
+            except LauncherError as error:
+                logger.warning("Failed to stop container for job %s: %s", job_id, error)
+            if log_dir is not None:
+                try:
+                    logs = self.client.logs(entry["id"])
+                    write_job_file(log_dir, AGENT_CONTAINER_LOG_FILE, logs)
+                except (LauncherError, OSError) as error:
+                    if not isinstance(error, LauncherNotFoundError):
+                        logger.warning(
+                            "Failed to save container logs for job %s: %s", job_id, error
+                        )
+            self.client.remove(entry["id"])
+            logger.info("Removed container for job %s", job_id)
+        except LauncherNotFoundError:
+            pass
+        except LauncherError as error:
+            logger.warning("Failed to remove container for job %s: %s", job_id, error)
+        # Done even when removal failed, so a container that lingers loses its
+        # database access and its copy of the operator's login, and the login
+        # reaper removes it.
+        self._end_run_of(entry["labels"], get_settings().container)
+
+    def remove_unheld_containers(self) -> None:
+        """Tear down every listed agent and chat container whose run this
+        process no longer holds.
+
+        A run's credentials are issued before its container is created and
+        revoked only after it is removed, so such a container belongs to a run
+        whose teardown could not finish, or to a run a web restart ended."""
+        try:
+            entries = self.client.list_containers([AGENT_LOGIN_LABEL])
+        except LauncherError as error:
+            logger.warning("Failed to list agent containers: %s", error)
+            return
+        held = held_run_roles()
+        for entry in entries:
+            if entry["labels"].get(AGENT_LOGIN_LABEL) not in held:
+                self._tear_down(entry)
+
+    def get_exit_code(self, job_id: str) -> int | ContainerGone | None:
+        """
+        Return the exit code of the agent container if it has stopped,
+        :attr:`ContainerGone.GONE` if the launcher has none for the job, else None.
+
+        Returns None if the container is still running or the launcher cannot be asked.
+        """
+        try:
+            entry = self._find_container(job_id)
+        except LauncherError as error:
             logger.warning("Failed to find container for job %s: %s", job_id, error)
             return None
+        if entry is None:
+            return ContainerGone.GONE
+        try:
+            result = self.client.inspect(entry["id"])
+        except LauncherNotFoundError:
+            return ContainerGone.GONE
+        except LauncherStorageError:
+            raise
+        except LauncherError as error:
+            logger.warning("Failed to get exit code for job %s: %s", job_id, error)
+            return None
+        if result["status"] in ("exited", "dead"):
+            exit_code = result["exit_code"]
+            if isinstance(exit_code, int):
+                return exit_code
+            if exit_code is not None:
+                try:
+                    return int(exit_code)
+                except (TypeError, ValueError):
+                    logger.warning(
+                        "Unexpected non-integer exit code for job %s: %r",
+                        job_id,
+                        exit_code,
+                    )
+        return None
+
+    def _listed_labels(self) -> list[dict[str, str]] | None:
+        """Labels of every agent and chat container the launcher lists, running
+        or exited, or None when the launcher cannot be asked."""
+        try:
+            entries = self.client.list_containers([AGENT_LOGIN_LABEL])
+        except LauncherError as error:
+            logger.warning("Failed to list agent containers: %s", error)
+            return None
+        return [entry["labels"] for entry in entries]
+
+    def live_login_roles(self) -> set[str] | None:
+        """Database logins of every agent and chat container the launcher lists,
+        running or exited, or None when the launcher cannot be asked."""
+        listed = self._listed_labels()
+        if listed is None:
+            return None
+        return {role for labels in listed if (role := labels.get(AGENT_LOGIN_LABEL))}
+
+    def live_job_ids(self) -> set[str] | None:
+        """Jobs of every agent and chat container the launcher lists, running or
+        exited, or None when the launcher cannot be asked."""
+        listed = self._listed_labels()
+        if listed is None:
+            return None
+        return {job for labels in listed if (job := labels.get("openscientist.job_id"))}
+
+    def _find_container(self, job_id: str) -> ContainerEntry | None:
+        """The launcher's entry of the agent container for a job, or None when
+        the launcher lists none. A failed call raises the launcher's error."""
+        entries = self.client.list_containers(
+            [f"openscientist.job_id={job_id}", "openscientist.type=agent"]
+        )
+        return entries[0] if entries else None
+
+    def _find_container_retrying(self, job_id: str) -> ContainerEntry | None:
+        """:meth:`_find_container`, tried again after each delay in
+        ``_LOOKUP_RETRY_DELAYS`` while the launcher call fails."""
+        for delay in _LOOKUP_RETRY_DELAYS:
+            try:
+                return self._find_container(job_id)
+            except LauncherError as error:
+                logger.warning(
+                    "Looking up the agent container of job %s failed, retrying in %gs: %s",
+                    job_id,
+                    delay,
+                    error,
+                )
+            time.sleep(delay)
+        return self._find_container(job_id)

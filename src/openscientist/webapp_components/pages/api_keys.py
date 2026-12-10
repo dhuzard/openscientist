@@ -6,21 +6,26 @@ from typing import Any
 from uuid import UUID
 
 from nicegui import ui
-from sqlalchemy import func, or_, select
+from sqlalchemy import Select, func, select, union
 from sqlalchemy.orm import selectinload
 
 from openscientist.api.auth import generate_api_key_secret, hash_secret
 from openscientist.auth import get_current_user_id, is_current_user_admin, require_auth
 from openscientist.database.models import APIKey, User
 from openscientist.database.rls import set_current_user
+from openscientist.database.search import contains
 from openscientist.database.session import get_admin_session, get_session_ctx
-from openscientist.webapp_components.ui_components import (
+from openscientist.webapp_components.components.common import (
     format_relative_time,
     render_dialog_actions,
     render_empty_state,
-    render_navigator,
+    render_field_row,
+    render_table_search,
 )
-from openscientist.webapp_components.utils import get_event_value, setup_timer_cleanup
+from openscientist.webapp_components.components.navigation import render_navigator
+from openscientist.webapp_components.components.paged_table import NO_MATCH_MESSAGE
+from openscientist.webapp_components.utils import in_page_client
+from openscientist.webapp_components.utils.permissions import revalidate_session
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +150,9 @@ async def _key_name_exists(session: Any, user_uuid: UUID, key_name: str) -> bool
 
 async def _create_key_for_user(user_id: str, key_name: str) -> str:
     """Create API key and return plaintext key to display exactly once."""
+    caller = await revalidate_session()
+    if caller is None or caller["user_id"] != user_id:
+        raise ValueError("Your session is no longer valid. Please sign in again.")
     user_uuid = UUID(user_id)
     async with get_session_ctx() as session:
         await set_current_user(session, user_uuid)
@@ -162,6 +170,9 @@ async def _create_key_for_user(user_id: str, key_name: str) -> str:
 
 async def _revoke_key(api_key_id: str, requester_id: str, is_admin: bool) -> bool:
     """Revoke API key by id, enforcing ownership for non-admin users."""
+    caller = await revalidate_session()
+    if caller is None or caller["user_id"] != requester_id or (is_admin and not caller["is_admin"]):
+        return False
     key_uuid = UUID(api_key_id)
     requester_uuid = UUID(requester_id)
 
@@ -188,38 +199,42 @@ async def _revoke_key(api_key_id: str, requester_id: str, is_admin: bool) -> boo
         return True
 
 
+def _api_keys_query(search: str, owner: UUID | None) -> Select[tuple[APIKey]]:
+    """The keys of ``owner``, or of every user when None, whose name holds
+    ``search``, or for every user also whose owner's name or email does. The
+    two matches are separate selects so each one uses its own table's trigram
+    index."""
+    listed = select(APIKey).options(selectinload(APIKey.user))
+    if owner is not None:
+        listed = listed.where(APIKey.user_id == owner)
+        if search:
+            listed = listed.where(contains(APIKey.name, search))
+    elif search:
+        matching = union(
+            select(APIKey.id).where(contains(APIKey.name, search)),
+            select(APIKey.id)
+            .join(User, User.id == APIKey.user_id)
+            .where(contains(User.name, search) | contains(User.email, search)),
+        )
+        listed = listed.where(APIKey.id.in_(matching))
+    return listed.order_by(APIKey.created_at.desc())
+
+
 async def _query_api_keys(search_query: str, is_admin: bool, user_id: str) -> list[APIKey]:
     """Query API keys according to role and search string."""
-    normalized = search_query.strip().lower()
+    caller = await revalidate_session()
+    if caller is None or caller["user_id"] != user_id or (is_admin and not caller["is_admin"]):
+        return []
+    search = search_query.strip()
     if is_admin:
         async with get_admin_session() as session:
-            stmt = (
-                select(APIKey).options(selectinload(APIKey.user)).order_by(APIKey.created_at.desc())
-            )
-            if normalized:
-                pattern = f"%{normalized}%"
-                stmt = stmt.join(User).where(
-                    or_(
-                        APIKey.name.ilike(pattern),
-                        User.name.ilike(pattern),
-                        User.email.ilike(pattern),
-                    )
-                )
-            result = await session.execute(stmt)
+            result = await session.execute(_api_keys_query(search, None))
             return list(result.scalars().all())
 
     user_uuid = UUID(user_id)
     async with get_session_ctx() as session:
         await set_current_user(session, user_uuid)
-        stmt = (
-            select(APIKey)
-            .options(selectinload(APIKey.user))
-            .where(APIKey.user_id == user_uuid)
-            .order_by(APIKey.created_at.desc())
-        )
-        if normalized:
-            stmt = stmt.where(APIKey.name.ilike(f"%{normalized}%"))
-        result = await session.execute(stmt)
+        result = await session.execute(_api_keys_query(search, user_uuid))
         return list(result.scalars().all())
 
 
@@ -276,6 +291,7 @@ def _open_revoke_dialog(
 ) -> None:
     """Open confirmation dialog for key revocation."""
 
+    @in_page_client
     async def do_revoke() -> None:
         try:
             requester_id = get_current_user_id()
@@ -328,8 +344,8 @@ def _api_keys_intro(is_admin: bool) -> str:
 def _search_placeholder(is_admin: bool) -> str:
     """Return search placeholder text based on role."""
     if is_admin:
-        return "Search by key name or user..."
-    return "Search by key name..."
+        return "Search keys by name, user name or email"
+    return "Search keys by name"
 
 
 def _make_create_key_handler(
@@ -365,6 +381,7 @@ def _make_create_key_handler(
 def _make_load_keys_handler(
     *,
     keys_table_container: ui.element,
+    search_box: ui.input,
     state: dict[str, str],
     is_admin: bool,
     user_id: str,
@@ -375,16 +392,20 @@ def _make_load_keys_handler(
         keys_table_container.clear()
         try:
             api_keys = await _query_api_keys(state["search"], is_admin, user_id)
+            has_keys = bool(api_keys)
+            if not has_keys and state["search"].strip():
+                has_keys = bool(await _query_api_keys("", is_admin, user_id))
         except Exception as exc:
             logger.error("Failed to load API keys: %s", exc, exc_info=True)
             with keys_table_container:
                 ui.label("Failed to load API keys. Check server logs.").classes("text-red-500")
             return
 
+        search_box.set_visibility(has_keys)
         if not api_keys:
             with keys_table_container:
-                if state["search"].strip():
-                    render_empty_state("No API keys match your search.")
+                if has_keys:
+                    render_empty_state(NO_MATCH_MESSAGE)
                 else:
                     render_empty_state("No API keys yet. Create one to get started.")
             return
@@ -411,7 +432,6 @@ def _make_load_keys_handler(
 async def api_keys_page() -> None:
     """API Keys management page."""
     ui.page_title("API Keys - OpenScientist")
-    _active_timers = setup_timer_cleanup()
     is_admin = is_current_user_admin()
     render_navigator(active_page="api-keys")
 
@@ -432,7 +452,7 @@ async def api_keys_page() -> None:
 
         with ui.card().classes("w-full"):
             ui.label("Create New API Key").classes("text-lg font-bold mb-2")
-            with ui.row().classes("w-full gap-4 items-end"):
+            with render_field_row():
                 key_name_input = ui.input(
                     label="Key Name",
                     placeholder="e.g., my-script, ci-pipeline",
@@ -449,24 +469,20 @@ async def api_keys_page() -> None:
                 )
                 ui.button("Create Key", icon="add", on_click=create_key).props("color=primary")
 
-        with ui.row().classes("w-full gap-4 items-end"):
-            search_input = ui.input(
-                label="Search",
-                placeholder=_search_placeholder(is_admin),
-            ).classes("flex-grow")
-            search_input.props("clearable outlined dense")
+        async def on_search(text: str) -> None:
+            state["search"] = text
+            await load_keys()
 
+        search_box = render_table_search(_search_placeholder(is_admin), on_search=on_search)
         keys_table_container = ui.column().classes("w-full")
         load_keys = _make_load_keys_handler(
             keys_table_container=keys_table_container,
+            search_box=search_box,
             state=state,
             is_admin=is_admin,
             user_id=user_id,
         )
 
-        async def on_search_change(event: Any) -> None:
-            state["search"] = get_event_value(event) or ""
-            await load_keys()
-
-        search_input.on("update:model-value", on_search_change)
-        _active_timers.append(ui.timer(0.1, load_keys, once=True))
+        # NiceGUI sends an async page once it returns, so loading here puts
+        # the keys into the first HTML.
+        await load_keys()

@@ -5,13 +5,21 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
+from openscientist import exec_broker_client
 from openscientist.agent.base import AgentConfig
 from openscientist.agent.claude_code_agent import ClaudeCodeAgent
+from openscientist.providers.anthropic import AnthropicProvider
 from openscientist.providers.base import ClaudeCompatible
+from openscientist.providers.bedrock import BedrockProvider
+from openscientist.providers.cborg import CborgProvider
+from openscientist.providers.foundry import FoundryProvider
+from openscientist.providers.vertex import VertexProvider
+from openscientist.settings import get_settings
 from tests.helpers import StubClaudeProvider
 
 
@@ -62,6 +70,23 @@ def test_build_options_uses_stdio_spec_for_openscientist_tools(tmp_path: Path) -
     assert "env" in cfg
     assert cfg["env"]["OPENSCIENTIST_JOB_ID"] == tmp_path.name
     assert cfg["env"]["OPENSCIENTIST_JOB_DIR"] == str(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("airgapped", "disallowed"), [("true", ["WebSearch", "WebFetch"]), ("false", [])]
+)
+def test_air_gapped_runs_withhold_the_web_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, airgapped: str, disallowed: list[str]
+) -> None:
+    # WebSearch asks Anthropic to run its search tool, which the proxy refuses
+    # for an air-gapped run, and WebFetch only meets the firewall.
+    monkeypatch.setenv("OPENSCIENTIST_AIRGAPPED", airgapped)
+    get_settings.cache_clear()
+    try:
+        options = _make_agent(tmp_path)._build_options()
+    finally:
+        get_settings.cache_clear()
+    assert options.disallowed_tools == disallowed
 
 
 def test_subprocess_env_passes_through_unrelated_openscientist_vars(
@@ -165,6 +190,42 @@ def test_build_options_defaults_to_provider_model(tmp_path: Path) -> None:
     options = agent._build_options()
 
     assert options.model == "stub-model"
+
+
+@pytest.mark.parametrize(
+    ("provider_class", "eager"),
+    [
+        (AnthropicProvider, True),
+        (BedrockProvider, True),
+        (FoundryProvider, True),
+        (VertexProvider, True),
+        (CborgProvider, False),
+    ],
+)
+def test_tool_input_streams_as_written_where_the_platform_supports_it(
+    tmp_path: Path, provider_class: type[ClaudeCompatible], eager: bool
+) -> None:
+    """A buffered tool argument arrives only once the model has finished it,
+    so a long report written in one Write sends nothing for minutes and the
+    CLI's idle watchdog aborts the call. The stub carries the provider's
+    choice, since building the real provider validates its configuration."""
+    provider = type(
+        "Provider", (_StubProvider,), {"streams_tool_input": provider_class.streams_tool_input}
+    )()
+    options = _make_agent(tmp_path, provider=provider)._build_options()
+    assert (options.env.get("CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING") == "1") is eager
+
+
+def test_tool_calls_outlast_the_executor_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        exec_broker_client,
+        "get_settings",
+        lambda: SimpleNamespace(container=SimpleNamespace(executor_timeout=900)),
+    )
+    options = _make_agent(tmp_path)._build_options()
+    assert options.env["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] == "1020000"
 
 
 def test_apply_provider_env_sets_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

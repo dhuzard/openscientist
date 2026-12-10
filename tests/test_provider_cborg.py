@@ -1,11 +1,13 @@
 """Tests for CBORG provider."""
 
 import os
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
 
+from openscientist.providers.base import AirgapEgress
 from openscientist.providers.cborg import CborgProvider
 from openscientist.settings import clear_settings_cache
 
@@ -100,13 +102,16 @@ class TestCborgGetCostInfo:
             activity_resp.json.return_value = {"data": [{"spend": 5.0}, {"spend": 3.0}]}
             activity_resp.raise_for_status = MagicMock()
 
-            mock_get.side_effect = [key_resp, activity_resp]
+            month_response = MagicMock()
+            month_response.json.return_value = {"data": [{"spend": 20.0}, {"spend": 10.0}]}
+
+            mock_get.side_effect = [key_resp, month_response, activity_resp]
 
             provider = CborgProvider()
             cost = provider.get_cost_info(lookback_hours=24)
 
             assert cost.provider_name == "CBORG"
-            assert cost.total_spend_usd == 50.0
+            assert cost.month_spend_usd == 30.0
             assert cost.recent_spend_usd == 8.0
             assert cost.budget_limit_usd == 200.0
             assert cost.budget_remaining_usd == 150.0
@@ -139,9 +144,9 @@ class TestCborgGetCostInfo:
             provider = CborgProvider()
             cost = provider.get_cost_info()
 
-            assert cost.total_spend_usd == 50.0
+            assert cost.month_spend_usd is None
             assert cost.recent_spend_usd is None
-            assert "unavailable" in (cost.data_lag_note or "").lower()
+            assert cost.data_lag_note == "Activity data unavailable"
 
     @patch("openscientist.providers.cborg.requests.get")
     def test_no_max_budget(self, mock_get):
@@ -164,7 +169,7 @@ class TestCborgGetCostInfo:
             activity_resp.json.return_value = {"data": []}
             activity_resp.raise_for_status = MagicMock()
 
-            mock_get.side_effect = [key_resp, activity_resp]
+            mock_get.side_effect = [key_resp, activity_resp, activity_resp]
 
             provider = CborgProvider()
             cost = provider.get_cost_info()
@@ -243,10 +248,16 @@ class TestCborgClaudeCompatible:
 
     def test_claude_model_name_uses_configured_model(self) -> None:
         settings = _mock_settings(model="claude-custom-model")
-        with patch("openscientist.providers.cborg.get_settings", return_value=settings):
+        with (
+            patch("openscientist.providers.cborg.get_settings", return_value=settings),
+            patch("openscientist.providers.base.get_settings", return_value=settings),
+        ):
             assert CborgProvider().claude_model_name() == "claude-custom-model"
 
-    def test_claude_model_name_falls_back_to_default(self) -> None:
-        settings = _mock_settings(model=None)
-        with patch("openscientist.providers.cborg.get_settings", return_value=settings):
-            assert CborgProvider().claude_model_name() == "claude-sonnet-4-20250514"
+
+def test_airgap_posture_is_unsupported_without_credentials() -> None:
+    """Without an endpoint and a token the provider cannot be routed through the proxy."""
+    posture = CborgProvider.airgap_posture(
+        SimpleNamespace(anthropic_base_url=None, anthropic_auth_token=None)  # type: ignore[arg-type]
+    )
+    assert posture.mode is AirgapEgress.UNSUPPORTED

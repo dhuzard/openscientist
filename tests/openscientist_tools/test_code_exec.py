@@ -23,50 +23,66 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.types import TextContent
 from sqlalchemy import delete
 
-from openscientist import exec_broker
+from openscientist import container_manager, exec_broker, exec_broker_client
 from openscientist.container_manager import get_container_manager
-from openscientist.database import AsyncSessionLocal
+from openscientist.database import async_session_local
 from openscientist.database.models.job import Job
 from openscientist.exec_broker_client import BrokerError
-from openscientist.job_container.secrets import make_exec_placeholder
+from openscientist.job_container.secrets import issue_run_credentials, revoke_run_credentials
 from openscientist.knowledge_state import KnowledgeState
+from openscientist.settings import clear_settings_cache
 from openscientist_tools import code_exec as code_exec_module
 from openscientist_tools.code_exec import execute_code
 from openscientist_tools.state import STATE
-
-
-def _docker_available() -> bool:
-    try:
-        import docker
-
-        client = docker.from_env()
-        client.ping()
-        client.images.get("openscientist-executor:latest")
-        return True
-    except Exception:
-        return False
-
-
-DOCKER_REQUIRED = pytest.mark.skipif(
-    not _docker_available(),
-    reason="Docker daemon and openscientist-executor:latest image required",
+from tests.launcher import (
+    EXECUTOR_IMAGE,
+    Launcher,
+    executor_image_problem,
+    image_digest,
+    remove_instance_containers,
 )
+from tests.stored_log import last_logged_entry
+
+_EXECUTOR_PROBLEM = executor_image_problem()
+
+DOCKER_REQUIRED = pytest.mark.skipif(_EXECUTOR_PROBLEM is not None, reason=_EXECUTOR_PROBLEM or "")
 
 
 @pytest.fixture
 def exec_broker_url(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Generator[str, None, None]:
-    """Run a real broker for subprocess tests, confining to tmp_path/jobs/<job_id>.
-    host_project_dir is unset so host<->container translation is an identity.
+    """Run a real broker and a real launcher for subprocess tests, confining to
+    tmp_path/jobs/<job_id>. host_project_dir is unset so host<->container
+    translation is an identity.
     """
+    import docker
+
     fake_settings = SimpleNamespace(
         secret_key=os.environ["OPENSCIENTIST_SECRET_KEY"],
-        container=SimpleNamespace(container_app_dir=str(tmp_path), host_project_dir=None),
+        container=SimpleNamespace(
+            container_app_dir=str(tmp_path),
+            host_project_dir=None,
+            executor_max_concurrent_per_job=2,
+        ),
     )
     monkeypatch.setattr(exec_broker, "get_settings", lambda: fake_settings)
-    app = exec_broker.create_exec_broker_app(
-        master_key=lambda: fake_settings.secret_key,
-        manager=get_container_manager,
+
+    # The broker's manager runs in this process, so point its launcher client
+    # at a real launcher whose job root is the same tmp_path the broker confines.
+    docker_client = docker.from_env()
+    digest = image_digest(docker_client, EXECUTOR_IMAGE)
+    (tmp_path / "jobs").mkdir(exist_ok=True)
+    launcher = Launcher.start(
+        tmp_path,
+        tmp_path / "jobs",
+        AGENT_IMAGE_DIGESTS=digest,
+        EXECUTOR_IMAGE_DIGESTS=digest,
     )
+    monkeypatch.setenv("OPENSCIENTIST_LAUNCHER_SOCKET_PATH", str(launcher.socket_path))
+    clear_settings_cache()
+    previous_manager = container_manager._container_manager
+    container_manager._container_manager = None
+
+    app = exec_broker.create_exec_broker_app(manager=get_container_manager)
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
@@ -84,15 +100,27 @@ def exec_broker_url(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Generato
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+        while _issued_roles:
+            revoke_run_credentials(_issued_roles.pop())
+        container_manager._container_manager = previous_manager
+        clear_settings_cache()
+        launcher.close()
+        remove_instance_containers(docker_client)
+
+
+#: Login roles of the runs :func:`_broker_env` started, ended with the broker.
+_issued_roles: list[str] = []
 
 
 def _broker_env(job_id: UUID, broker_url: str) -> dict[str, str]:
-    """Subprocess env pointing the tool at the test broker with a valid token."""
+    """Subprocess env pointing the tool at the test broker with a live run's token."""
+    role = f"agent_{uuid4().hex}"
+    _issued_roles.append(role)
     return {
         "OPENSCIENTIST_EXEC_BROKER_URL": broker_url,
-        "OPENSCIENTIST_EXEC_TOKEN": make_exec_placeholder(
-            os.environ["OPENSCIENTIST_SECRET_KEY"], str(job_id)
-        ),
+        "OPENSCIENTIST_EXEC_TOKEN": issue_run_credentials(
+            str(job_id), role, "discovery", airgapped=False
+        ).exec_token,
     }
 
 
@@ -106,7 +134,7 @@ async def _spawned_for_job(
     *,
     env_overrides: dict[str, str] | None = None,
 ) -> AsyncGenerator[ClientSession, None]:
-    async with AsyncSessionLocal(thread_safe=True) as setup:
+    async with async_session_local() as setup:
         setup.add(
             Job(
                 id=job_id,
@@ -130,7 +158,7 @@ async def _spawned_for_job(
                 await session.initialize()
                 yield session
     finally:
-        async with AsyncSessionLocal(thread_safe=True) as cleanup:
+        async with async_session_local() as cleanup:
             await cleanup.execute(delete(Job).where(Job.id == job_id))
             await cleanup.commit()
 
@@ -164,8 +192,11 @@ def _clear_data_caches() -> None:
     code_exec_module._DATA_ERROR.clear()
 
 
-def _mock_broker(monkeypatch: pytest.MonkeyPatch, result: dict[str, Any]) -> MagicMock:
-    """Patch the broker client to return ``result``, with identity path settings."""
+def _mock_broker(
+    monkeypatch: pytest.MonkeyPatch, result: dict[str, Any], executor_timeout: int = 240
+) -> MagicMock:
+    """Patch the broker client to return ``result``, with identity path settings and
+    ``executor_timeout`` as the job's launch env sets it."""
     broker = MagicMock(return_value=result)
     monkeypatch.setattr(code_exec_module, "execute_code_via_broker", broker)
     monkeypatch.setattr(
@@ -175,13 +206,18 @@ def _mock_broker(monkeypatch: pytest.MonkeyPatch, result: dict[str, Any]) -> Mag
             container=SimpleNamespace(host_project_dir=None, container_app_dir="/app")
         ),
     )
+    monkeypatch.setattr(
+        exec_broker_client,
+        "get_settings",
+        lambda: SimpleNamespace(container=SimpleNamespace(executor_timeout=executor_timeout)),
+    )
     return broker
 
 
 # ----- In-process branch coverage (broker HTTP mocked) -----
 
 
-def test_execute_code_python_happy_path(
+async def test_execute_code_python_happy_path(
     monkeypatch: pytest.MonkeyPatch,
     state_job_dir: Path,
     patched_ks_persistence: KnowledgeState,
@@ -191,14 +227,14 @@ def test_execute_code_python_happy_path(
         {"success": True, "output": "hello world", "execution_time": 0.5, "plots": []},
     )
 
-    result = execute_code("print('hello world')")
+    result = await execute_code("print('hello world')")
 
     assert "hello world" in result
     assert "successfully" in result.lower() or "✅" in result
     broker.assert_called_once()
     call_kwargs = broker.call_args.kwargs
     assert call_kwargs["language"] == "python"
-    assert call_kwargs["timeout"] == 60
+    assert call_kwargs["timeout"] == 240
     assert call_kwargs["job_id"] == state_job_dir.name
     # The output dir is forwarded as a host-absolute path.
     assert call_kwargs["output_dir"] == str((state_job_dir / "provenance").resolve())
@@ -208,7 +244,7 @@ def test_execute_code_python_happy_path(
     assert last_log["success"] is True
 
 
-def test_execute_code_rust_happy_path(
+async def test_execute_code_rust_happy_path(
     monkeypatch: pytest.MonkeyPatch,
     state_job_dir: Path,
     patched_ks_persistence: KnowledgeState,
@@ -218,7 +254,7 @@ def test_execute_code_rust_happy_path(
         {"success": True, "output": "42", "execution_time": 1.2, "plots": []},
     )
 
-    execute_code('fn main(){println!("42");}', language="rust")
+    await execute_code('fn main(){println!("42");}', language="rust")
 
     call_kwargs = broker.call_args.kwargs
     assert call_kwargs["language"] == "rust"
@@ -227,7 +263,23 @@ def test_execute_code_rust_happy_path(
     assert "data_path" not in call_kwargs
 
 
-def test_execute_code_sparql_happy_path(
+async def test_execute_code_rust_asks_for_an_executor_timeout_above_its_floor(
+    monkeypatch: pytest.MonkeyPatch,
+    state_job_dir: Path,
+    patched_ks_persistence: KnowledgeState,
+) -> None:
+    broker = _mock_broker(
+        monkeypatch,
+        {"success": True, "output": "42", "execution_time": 1.2, "plots": []},
+        executor_timeout=900,
+    )
+
+    await execute_code('fn main(){println!("42");}', language="rust")
+
+    assert broker.call_args.kwargs["timeout"] == 900
+
+
+async def test_execute_code_sparql_happy_path(
     monkeypatch: pytest.MonkeyPatch,
     state_job_dir: Path,
     patched_ks_persistence: KnowledgeState,
@@ -237,26 +289,26 @@ def test_execute_code_sparql_happy_path(
         {"success": True, "output": "rows: 0", "execution_time": 0.3, "plots": []},
     )
 
-    execute_code("SELECT * WHERE { ?s ?p ?o } LIMIT 1", language="sparql")
+    await execute_code("SELECT * WHERE { ?s ?p ?o } LIMIT 1", language="sparql")
 
     call_kwargs = broker.call_args.kwargs
     assert call_kwargs["language"] == "sparql"
-    assert call_kwargs["timeout"] == 60
+    assert call_kwargs["timeout"] == 240
 
 
-def test_execute_code_invalid_language_returns_error(
+async def test_execute_code_invalid_language_returns_error(
     monkeypatch: pytest.MonkeyPatch,
     state_job_dir: Path,
     patched_ks_persistence: KnowledgeState,
 ) -> None:
-    result = execute_code("anything", language="lisp")
-    assert result == (
-        "❌ ERROR: Unsupported language 'lisp'. Supported: 'python', 'rust', 'sparql'"
-    )
+    result = await execute_code("anything", language="lisp")
+    # The unsupported language is reported and nothing is executed or logged
+    assert result.startswith("❌")
+    assert "lisp" in result
     assert patched_ks_persistence.data["analysis_log"] == []
 
 
-def test_execute_code_failure_returns_error_format(
+async def test_execute_code_failure_returns_error_format(
     monkeypatch: pytest.MonkeyPatch,
     state_job_dir: Path,
     patched_ks_persistence: KnowledgeState,
@@ -273,7 +325,7 @@ def test_execute_code_failure_returns_error_format(
         },
     )
 
-    result = execute_code("print(1/0)")
+    result = await execute_code("print(1/0)")
     assert "❌" in result or "failed" in result.lower()
     assert "ZeroDivisionError" in result or "division by zero" in result
 
@@ -281,7 +333,7 @@ def test_execute_code_failure_returns_error_format(
     assert last_log["success"] is False
 
 
-def test_execute_code_broker_unavailable_returns_error(
+async def test_execute_code_broker_unavailable_returns_error(
     monkeypatch: pytest.MonkeyPatch,
     state_job_dir: Path,
     patched_ks_persistence: KnowledgeState,
@@ -289,13 +341,16 @@ def test_execute_code_broker_unavailable_returns_error(
     broker = _mock_broker(monkeypatch, {})
     broker.side_effect = BrokerError("connection refused")
 
-    result = execute_code("print('hi')")
-    assert result.startswith("❌ ERROR: code execution service unavailable")
+    result = await execute_code("print('hi')")
+    # The transport error is surfaced, so the agent can tell a dead service
+    # apart from a failed execution
+    assert result.startswith("❌")
+    assert "connection refused" in result
     # A transport failure is exceptional: nothing is logged as an execution.
     assert patched_ks_persistence.data["analysis_log"] == []
 
 
-def test_execute_code_python_with_data_files(
+async def test_execute_code_python_with_data_files(
     monkeypatch: pytest.MonkeyPatch,
     state_job_dir: Path,
     patched_ks_persistence: KnowledgeState,
@@ -309,7 +364,7 @@ def test_execute_code_python_with_data_files(
         {"success": True, "output": "", "execution_time": 0.1, "plots": []},
     )
 
-    execute_code("pass")
+    await execute_code("pass")
 
     call_kwargs = broker.call_args.kwargs
     assert call_kwargs["data_path"] == str((state_job_dir / "a.csv").resolve())
@@ -322,7 +377,7 @@ def test_execute_code_python_with_data_files(
     }
 
 
-def test_execute_code_python_data_load_failure(
+async def test_execute_code_python_data_load_failure(
     monkeypatch: pytest.MonkeyPatch,
     state_job_dir: Path,
     patched_ks_persistence: KnowledgeState,
@@ -342,13 +397,15 @@ def test_execute_code_python_data_load_failure(
     # so make sure the file exists so we hit the load branch.
     missing.write_text("dummy")
 
-    result = execute_code("print('hi')")
-    assert "❌ ERROR: Cannot execute code" in result
-    assert "data file failed to load" in result
+    result = await execute_code("print('hi')")
+    # The error names the failing stage and the file that could not be loaded
+    assert result.startswith("❌")
+    assert "data file" in result.lower()
+    assert str(missing) in result
     broker.assert_not_called()
 
 
-def test_execute_code_cache_hits_on_second_call(
+async def test_execute_code_cache_hits_on_second_call(
     monkeypatch: pytest.MonkeyPatch,
     state_job_dir: Path,
     patched_ks_persistence: KnowledgeState,
@@ -371,8 +428,8 @@ def test_execute_code_cache_hits_on_second_call(
         {"success": True, "output": "", "execution_time": 0, "plots": []},
     )
 
-    execute_code("pass")
-    execute_code("pass")
+    await execute_code("pass")
+    await execute_code("pass")
 
     assert call_count["n"] == 1
 
@@ -411,8 +468,7 @@ async def test_execute_python_via_subprocess(
         text = _text(response)
         assert "hello world" in text
 
-        reloaded = KnowledgeState.load_from_database_sync(str(job_id))
-        last_log = reloaded.data["analysis_log"][-1]
+        last_log = await last_logged_entry(job_id)
         assert last_log["action"] == "execute_code"
         assert last_log["success"] is True
         assert last_log["description"] == "smoke test description"
@@ -448,8 +504,7 @@ async def test_execute_rust_via_subprocess(
         text = _text(response)
         assert "hi from rust" in text
 
-        reloaded = KnowledgeState.load_from_database_sync(str(job_id))
-        last_log = reloaded.data["analysis_log"][-1]
+        last_log = await last_logged_entry(job_id)
         assert last_log["action"] == "execute_code"
         assert last_log["success"] is True
 
@@ -493,8 +548,7 @@ async def test_execute_python_with_plot_via_subprocess(
         plots = sorted((job_dir / "provenance").glob("plot_*.png"))
         assert plots, "no plot files were written by the executor"
 
-        reloaded = KnowledgeState.load_from_database_sync(str(job_id))
-        last_log = reloaded.data["analysis_log"][-1]
+        last_log = await last_logged_entry(job_id)
         assert last_log["success"] is True
         assert len(last_log["plots"]) >= 1
 
@@ -542,8 +596,7 @@ async def test_execute_python_with_data_file_via_subprocess(
         assert "rows: 2" in text
         assert "first: sentinel-42" in text
 
-        reloaded = KnowledgeState.load_from_database_sync(str(job_id))
-        last_log = reloaded.data["analysis_log"][-1]
+        last_log = await last_logged_entry(job_id)
         assert last_log["success"] is True
 
 
@@ -630,7 +683,6 @@ async def test_execute_python_failure_via_subprocess(
         text = _text(response)
         assert "ZeroDivisionError" in text or "division by zero" in text
 
-        reloaded = KnowledgeState.load_from_database_sync(str(job_id))
-        last_log = reloaded.data["analysis_log"][-1]
+        last_log = await last_logged_entry(job_id)
         assert last_log["action"] == "execute_code"
         assert last_log["success"] is False

@@ -7,14 +7,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from openscientist.exceptions import ProviderError
-from openscientist.providers import get_provider
+from openscientist.providers import get_provider, provider_class, provider_ids
 from openscientist.providers.anthropic import AnthropicProvider
 from openscientist.providers.base import CostInfo, Provider
 from openscientist.providers.bedrock import BedrockProvider
 from openscientist.providers.cborg import CborgProvider
 from openscientist.providers.foundry import FoundryProvider
 from openscientist.providers.vertex import VertexProvider
-from openscientist.settings import clear_settings_cache
+from openscientist.settings import clear_settings_cache, get_settings
 
 # ─── Concrete stub for testing the Provider base ──────────────────────
 
@@ -118,40 +118,34 @@ class TestGetProvider:
 
 
 class TestAgentBackendForProvider:
-    """`backend_for_provider_id` maps a provider id to its agent backend
-    without instantiating the provider (which would validate auth)."""
+    """`agent_class_for_provider_id` maps a provider id to its agent backend
+    without instantiating the provider, which would validate auth (no auth env
+    is set here)."""
 
     def test_codex_compatible_provider_maps_to_codex(self):
         from openscientist.agent.base import AgentBackend
-        from openscientist.agent.factory import backend_for_provider_id
+        from openscientist.agent.factory import agent_class_for_provider_id
 
-        assert backend_for_provider_id("openai") is AgentBackend.CODEX
-        assert backend_for_provider_id("azure-openai") is AgentBackend.CODEX
-        assert backend_for_provider_id("ollama") is AgentBackend.CODEX
-        # vLLM is OpenAI-wire but not a Codex backend, so omp is its only harness.
-        assert backend_for_provider_id("vllm") is AgentBackend.OMP
-        # llama.cpp is likewise OpenAI-wire but not a Codex backend.
-        assert backend_for_provider_id("llamacpp") is AgentBackend.OMP
+        assert agent_class_for_provider_id("openai").backend is AgentBackend.CODEX
+        assert agent_class_for_provider_id("azure-openai").backend is AgentBackend.CODEX
+        # Ollama, vLLM and llama.cpp are OpenAI-wire but not Codex backends, so
+        # omp is their only harness.
+        assert agent_class_for_provider_id("ollama").backend is AgentBackend.OMP
+        assert agent_class_for_provider_id("vllm").backend is AgentBackend.OMP
+        assert agent_class_for_provider_id("llamacpp").backend is AgentBackend.OMP
 
     def test_claude_compatible_providers_map_to_claude_code(self):
         from openscientist.agent.base import AgentBackend
-        from openscientist.agent.factory import backend_for_provider_id
+        from openscientist.agent.factory import agent_class_for_provider_id
 
         for pid in ("anthropic", "cborg", "vertex", "bedrock", "foundry"):
-            assert backend_for_provider_id(pid) is AgentBackend.CLAUDE_CODE
+            assert agent_class_for_provider_id(pid).backend is AgentBackend.CLAUDE_CODE
 
     def test_unknown_provider_defaults_to_claude_code(self):
         from openscientist.agent.base import AgentBackend
-        from openscientist.agent.factory import backend_for_provider_id
+        from openscientist.agent.factory import agent_class_for_provider_id
 
-        assert backend_for_provider_id("does-not-exist") is AgentBackend.CLAUDE_CODE
-
-    def test_does_not_instantiate_provider(self):
-        # No auth env is set, yet this must not raise (instantiation would).
-        from openscientist.agent.base import AgentBackend
-        from openscientist.agent.factory import backend_for_provider_id
-
-        assert backend_for_provider_id("openai") is AgentBackend.CODEX
+        assert agent_class_for_provider_id("does-not-exist").backend is AgentBackend.CLAUDE_CODE
 
 
 class TestProviderInit:
@@ -172,18 +166,18 @@ class TestCostInfo:
     def test_basic_creation(self):
         info = CostInfo(
             provider_name="test",
-            total_spend_usd=100.0,
+            month_spend_usd=100.0,
             recent_spend_usd=10.0,
             recent_period_hours=24,
         )
         assert info.provider_name == "test"
-        assert info.total_spend_usd == 100.0
+        assert info.month_spend_usd == 100.0
         assert info.budget_limit_usd is None
 
     def test_optional_fields(self):
         info = CostInfo(
             provider_name="test",
-            total_spend_usd=50.0,
+            month_spend_usd=50.0,
             recent_spend_usd=5.0,
             recent_period_hours=24,
             budget_limit_usd=200.0,
@@ -192,100 +186,6 @@ class TestCostInfo:
         )
         assert info.budget_remaining_usd == 150.0
         assert info.data_lag_note == "Data current as of 6:35 AM"
-
-
-class TestCheckBudgetLimits:
-    """Tests for Provider.check_budget_limits()."""
-
-    def _make_provider(self, **cost_kwargs) -> StubProvider:
-        cost = CostInfo(
-            provider_name="stub",
-            recent_period_hours=24,
-            **cost_kwargs,
-        )
-        return StubProvider(cost_info=cost)
-
-    def test_under_budget_can_proceed(self):
-        provider = self._make_provider(total_spend_usd=10.0, recent_spend_usd=5.0)
-        with patch.dict(
-            os.environ,
-            {
-                "MAX_PROJECT_SPEND_TOTAL_USD": "1000",
-                "MAX_PROJECT_SPEND_24H_USD": "100",
-            },
-        ):
-            clear_settings_cache()
-            result = provider.check_budget_limits()
-        assert result["can_proceed"] is True
-        assert result["errors"] == []
-
-    def test_total_spend_exceeded_blocks(self):
-        provider = self._make_provider(total_spend_usd=1001.0, recent_spend_usd=5.0)
-        with patch.dict(os.environ, {"MAX_PROJECT_SPEND_TOTAL_USD": "1000"}):
-            clear_settings_cache()
-            result = provider.check_budget_limits()
-        assert result["can_proceed"] is False
-        assert any("Total spend" in e for e in result["errors"])
-
-    def test_recent_spend_exceeded_blocks(self):
-        provider = self._make_provider(total_spend_usd=10.0, recent_spend_usd=200.0)
-        with patch.dict(os.environ, {"MAX_PROJECT_SPEND_24H_USD": "100"}):
-            clear_settings_cache()
-            result = provider.check_budget_limits()
-        assert result["can_proceed"] is False
-        assert any("Last 24h" in e for e in result["errors"])
-
-    def test_warning_threshold_warns_but_allows(self):
-        provider = self._make_provider(total_spend_usd=10.0, recent_spend_usd=80.0)
-        with patch.dict(
-            os.environ,
-            {
-                "MAX_PROJECT_SPEND_24H_USD": "100",
-                "WARN_PROJECT_SPEND_24H_USD": "75",
-            },
-        ):
-            clear_settings_cache()
-            result = provider.check_budget_limits()
-        assert result["can_proceed"] is True
-        assert any("approaching" in w for w in result["warnings"])
-
-    def test_provider_budget_exhausted_blocks(self):
-        provider = self._make_provider(
-            total_spend_usd=10.0,
-            recent_spend_usd=5.0,
-            budget_limit_usd=100.0,
-            budget_remaining_usd=0.0,
-        )
-        result = provider.check_budget_limits()
-        assert result["can_proceed"] is False
-        assert any("exhausted" in e for e in result["errors"])
-
-    def test_provider_budget_low_warns(self):
-        provider = self._make_provider(
-            total_spend_usd=10.0,
-            recent_spend_usd=5.0,
-            budget_limit_usd=100.0,
-            budget_remaining_usd=5.0,
-        )
-        result = provider.check_budget_limits()
-        assert result["can_proceed"] is True
-        assert any("budget low" in w for w in result["warnings"])
-
-    def test_cost_info_unavailable_warns_but_allows(self):
-        provider = self._make_provider(
-            total_spend_usd=None,
-            recent_spend_usd=None,
-            data_lag_note="Billing data delayed",
-        )
-        result = provider.check_budget_limits()
-        assert result["can_proceed"] is True
-        assert any("unavailable" in w for w in result["warnings"])
-
-    def test_cost_fetch_failure_warns_but_allows(self):
-        provider = StubProvider(cost_info=None)  # get_cost_info will raise
-        result = provider.check_budget_limits()
-        assert result["can_proceed"] is True
-        assert any("Could not check" in w for w in result["warnings"])
 
 
 # ─── check_provider_config ────────────────────────────────────────────
@@ -525,6 +425,13 @@ class TestProviderEnvironmentSwitching:
                 patchers.append(
                     patch("openscientist.providers.vertex.os.path.exists", return_value=True)
                 )
+            # The base reads the shared settings for the model warning.
+            if provider_cls in (AnthropicProvider, CborgProvider):
+                patchers.append(
+                    patch(
+                        "openscientist.providers.base.get_settings", return_value=settings_factory()
+                    )
+                )
 
             with ExitStack() as stack:
                 for patcher in patchers:
@@ -548,3 +455,145 @@ def test_base_provider_does_not_resolve_context_window_app_side() -> None:
         return_value=SimpleNamespace(provider=SimpleNamespace(model_context_tokens=None)),
     ):
         assert stub.prelaunch_model_context_env() == {}
+
+
+# ─── live_check dispatch ─────────────────────────────────────────────────────
+
+
+def test_live_check_reports_settings_validation_errors() -> None:
+    """A settings-level error (the model format) fails the check without reaching the network."""
+    result = AnthropicProvider.live_check(
+        "anthropic", {"ANTHROPIC_API_KEY": "sk-test", "OPENSCIENTIST_MODEL": "gpt-4o"}
+    )
+    assert not result.ok
+    assert "OPENSCIENTIST_MODEL" in result.detail
+
+
+def test_live_check_without_a_provider_override_reports_no_check() -> None:
+    """A provider that leaves the base _live_check in place reports no check."""
+    result = StubProvider.live_check("stub", {})
+    assert result.ok
+
+
+@pytest.fixture
+def provider_credentials(monkeypatch, tmp_path):
+    credentials = {
+        key: f"sk-real-{key.lower()}"
+        for key in (
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_OAUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_FOUNDRY_API_KEY",
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+            "AZURE_OPENAI_API_KEY",
+            "AZURE_CLIENT_SECRET",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "GOOGLE_CLOUD_ACCESS_TOKEN",
+            "VLLM_API_KEY",
+            "LLAMACPP_API_KEY",
+        )
+    }
+    gcp_credentials = tmp_path / "gcp.json"
+    gcp_credentials.write_text('{"type": "service_account"}')
+    credentials["GOOGLE_APPLICATION_CREDENTIALS"] = str(gcp_credentials)
+    for key, value in credentials.items():
+        monkeypatch.setenv(key, value)
+    for key, value in {
+        "ANTHROPIC_BASE_URL": "https://api.cborg.lbl.gov",
+        "ANTHROPIC_FOUNDRY_RESOURCE": "foundry-resource",
+        "ANTHROPIC_FOUNDRY_BASE_URL": "https://foundry-resource.services.ai.azure.com/anthropic",
+        "AZURE_OPENAI_RESOURCE": "azure-resource",
+        "ANTHROPIC_VERTEX_PROJECT_ID": "vertex-project",
+        "GCP_BILLING_ACCOUNT_ID": "012345-ABCDEF",
+        "CLOUD_ML_REGION": "us-east5",
+        "AWS_REGION": "us-east-1",
+        "AWS_PROFILE": "bedrock-profile",
+        "CODEX_AUTH_HOST_PATH": str(tmp_path / "codex-auth.json"),
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("OPENSCIENTIST_MODEL", raising=False)
+    clear_settings_cache()
+    yield credentials
+    clear_settings_cache()
+
+
+def _alternative_choices() -> list[object]:
+    """Every provider once per member of its alternatives, so each credential path is checked."""
+    return [
+        pytest.param(provider_id, keep, id=f"{provider_id}-{keep}")
+        for provider_id in provider_ids()
+        for keep in range(
+            max(
+                (len(group) for group in provider_class(provider_id).setup_alternatives()),
+                default=1,
+            )
+        )
+    ]
+
+
+def _keep_one_alternative(monkeypatch, provider_id: str, keep: int) -> None:
+    """Unset every alternative but member ``keep`` of each group, since a provider refuses several together."""
+    for group in provider_class(provider_id).setup_alternatives():
+        for index, member in enumerate(group):
+            if index != keep % len(group):
+                for alias in member:
+                    monkeypatch.delenv(alias, raising=False)
+    clear_settings_cache()
+
+
+@pytest.mark.parametrize(("provider_id", "keep"), _alternative_choices())
+@pytest.mark.parametrize("proxy_mode", ["routed", "no-route", "credential-override"])
+def test_proxied_container_env_excludes_every_real_credential(
+    monkeypatch, provider_credentials, provider_id, keep, proxy_mode
+):
+    monkeypatch.setenv("OPENSCIENTIST_PROVIDER", provider_id)
+    if provider_id in ("vllm", "llamacpp", "azure-openai"):
+        monkeypatch.setenv("OPENSCIENTIST_MODEL", "served-model")
+    _keep_one_alternative(monkeypatch, provider_id, keep)
+    provider = get_provider()
+    if proxy_mode == "no-route":
+        monkeypatch.setattr(provider, "proxy_env_overrides", lambda **kwargs: {})
+    elif proxy_mode == "credential-override":
+        monkeypatch.setattr(
+            provider,
+            "proxy_env_overrides",
+            lambda **kwargs: provider.container_env(get_settings().provider),
+        )
+    env = provider.proxied_container_env(
+        proxy_base_url="http://proxy:8081", placeholder="job-placeholder"
+    )
+    for secret in provider_credentials.values():
+        assert all(secret not in value for value in env.values()), env
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "oauth_only", "container_key", "harness_key"),
+    [
+        ("anthropic", False, "ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
+        ("anthropic", True, "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN"),
+        ("cborg", False, "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"),
+    ],
+)
+def test_proxied_anthropic_credentials_reach_both_harnesses(
+    monkeypatch, provider_credentials, provider_id, oauth_only, container_key, harness_key
+):
+    monkeypatch.setenv("OPENSCIENTIST_PROVIDER", provider_id)
+    _keep_one_alternative(monkeypatch, provider_id, 1 if oauth_only else 0)
+    provider = get_provider()
+    proxy = "http://proxy:8081"
+    env = provider.proxied_container_env(proxy_base_url=proxy, placeholder="job-placeholder")
+    assert env[container_key] == "job-placeholder"
+    for key in provider_credentials:
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    clear_settings_cache()
+    env.update(get_provider().harness_env(proxy=proxy))
+    assert env[harness_key] == "job-placeholder"
+    for secret in provider_credentials.values():
+        assert all(secret not in value for value in env.values()), env

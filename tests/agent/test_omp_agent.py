@@ -11,9 +11,11 @@ import json
 import os
 import stat
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from openscientist import exec_broker_client
 from openscientist.agent.base import AgentConfig, TurnOutcome
 from openscientist.agent.omp_agent import OmpAgent
 from openscientist.exceptions import McpToolsUnavailableError
@@ -106,12 +108,13 @@ def _write_stub(path: Path, stream: list[dict[str, object]]) -> None:
     """Write a fake-omp that records argv and emits ``stream``.
 
     Env knobs: ``OMP_STUB_ARGV_OUT``, ``OMP_STUB_SLEEP``, ``OMP_STUB_EXIT``,
-    ``OMP_STUB_EMIT``, ``OMP_STUB_MCP_HANDSHAKE_SKIP`` (spawns that skip the
-    handshake marker), ``OMP_STUB_FAIL_AFTER`` (spawn index that starts failing),
-    ``OMP_STUB_EMIT_FIRST`` (emit before sleeping, so a timeout still has a
-    partial stream to parse), and ``OMP_STUB_CHILD_PID_OUT`` (spawn a long-lived
-    grandchild and record its pid, standing in for the MCP server children real
-    omp starts).
+    ``OMP_STUB_EMIT``, ``OMP_STUB_MCP_NOT_READY`` (spawns whose tools server is
+    not ready, which refuse the prompt as omp does when ``OMP_MCP_REQUIRE_READY``
+    is set and otherwise run without the tools), ``OMP_STUB_FAIL_AFTER`` (spawn
+    index that starts failing), ``OMP_STUB_EMIT_FIRST`` (emit before sleeping, so
+    a timeout still has a partial stream to parse), and ``OMP_STUB_CHILD_PID_OUT``
+    (spawn a long-lived grandchild and record its pid, standing in for the MCP
+    server children real omp starts).
     """
     payload = json.dumps(stream)
     script = f"""#!/usr/bin/env python3
@@ -146,13 +149,18 @@ fail_after = os.environ.get("OMP_STUB_FAIL_AFTER")
 failing = fail_after is not None and SPAWN >= int(fail_after)
 
 
-def write_mcp_handshake():
-    # Imitates the real server touching this on tools/list.
-    if not CWD or SPAWN < int(os.environ.get("OMP_STUB_MCP_HANDSHAKE_SKIP", "0")):
+def refuse_when_not_ready():
+    # omp v18's print mode with OMP_MCP_REQUIRE_READY: the session event, then
+    # no prompt, the refusal on stderr and exit 1.
+    if SPAWN >= int(os.environ.get("OMP_STUB_MCP_NOT_READY", "0")):
         return
-    d = os.path.join(CWD, ".omp")
-    os.makedirs(d, exist_ok=True)
-    open(os.path.join(d, "mcp_handshake"), "w").close()
+    if os.environ.get("OMP_MCP_REQUIRE_READY") != "1":
+        return
+    print(json.dumps({{"type": "session", "id": "SID-refused"}}), flush=True)
+    print('Warning: MCP server "openscientist-tools" not ready after 30000ms; '
+          "its tools are unavailable for this run.", file=sys.stderr)
+    print("Error: MCP servers not ready: openscientist-tools", file=sys.stderr)
+    sys.exit(1)
 
 
 def write_session():
@@ -181,7 +189,7 @@ def emit():
         print(json.dumps(event), flush=True)
 
 
-write_mcp_handshake()
+refuse_when_not_ready()
 emit_first = os.environ.get("OMP_STUB_EMIT_FIRST") == "1"
 if emit_first:
     emit()
@@ -295,41 +303,39 @@ class TestTurnPrompt:
 
 
 class TestMissingMcpToolsGuard:
-    """Keys off the server's handshake marker, not the agent's own tool calls."""
+    """Keys off omp's own readiness refusal, not the agent's own tool calls."""
 
     @pytest.mark.asyncio
-    async def test_completes_when_the_server_was_asked_for_its_tools(
+    async def test_completes_when_omp_finds_the_tools_ready(
         self, tmp_path: Path, stub_bin: Path
     ) -> None:
         result = await _agent(tmp_path, system_prompt="SYS").run_iteration("go")
         assert result.outcome is TurnOutcome.COMPLETED
 
     @pytest.mark.asyncio
-    async def test_fails_when_the_server_was_never_asked(
+    async def test_fails_when_the_tools_server_is_never_ready(
         self, tmp_path: Path, stub_bin: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("OMP_STUB_MCP_HANDSHAKE_SKIP", "99")
+        """Without the readiness requirement omp would run the turn on built-ins
+        alone, so this also fails if the agent stops asking omp for it."""
+        monkeypatch.setenv("OMP_STUB_MCP_NOT_READY", "99")
         with pytest.raises(McpToolsUnavailableError, match="not available"):
             await _agent(tmp_path, system_prompt="SYS").run_iteration("go")
 
     @pytest.mark.asyncio
-    async def test_a_marker_left_by_an_earlier_turn_is_not_trusted(
+    async def test_an_ambient_opt_out_does_not_disable_the_requirement(
         self, tmp_path: Path, stub_bin: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Each turn respawns the server, so the marker must describe this run."""
-        monkeypatch.setenv("OMP_STUB_MCP_HANDSHAKE_SKIP", "99")
-        agent = _agent(tmp_path, system_prompt="SYS")
-        marker = agent._mcp_handshake_marker()
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.touch()
+        monkeypatch.setenv("OMP_MCP_REQUIRE_READY", "0")
+        monkeypatch.setenv("OMP_STUB_MCP_NOT_READY", "99")
         with pytest.raises(McpToolsUnavailableError):
-            await agent.run_iteration("go")
+            await _agent(tmp_path, system_prompt="SYS").run_iteration("go")
 
     @pytest.mark.asyncio
     async def test_a_retry_that_gets_its_tools_completes(
         self, tmp_path: Path, stub_bin: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("OMP_STUB_MCP_HANDSHAKE_SKIP", "1")
+        monkeypatch.setenv("OMP_STUB_MCP_NOT_READY", "1")
         result = await _agent(tmp_path, system_prompt="SYS").run_iteration("go")
         assert result.outcome is TurnOutcome.COMPLETED
 
@@ -337,7 +343,7 @@ class TestMissingMcpToolsGuard:
     async def test_a_retry_that_fails_is_not_blamed_on_missing_tools(
         self, tmp_path: Path, stub_bin: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("OMP_STUB_MCP_HANDSHAKE_SKIP", "99")
+        monkeypatch.setenv("OMP_STUB_MCP_NOT_READY", "1")
         monkeypatch.setenv("OMP_STUB_FAIL_AFTER", "1")
         result = await _agent(tmp_path, system_prompt="SYS").run_iteration("go")
         assert result.outcome is TurnOutcome.FAILED
@@ -385,6 +391,18 @@ class TestMcpConfig:
         assert server["env"]["OPENSCIENTIST_JOB_ID"] == tmp_path.resolve().name
         assert server["env"]["OPENSCIENTIST_USE_HYPOTHESES"] == "1"
 
+    def test_tool_calls_outlast_the_executor_timeout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            exec_broker_client,
+            "get_settings",
+            lambda: SimpleNamespace(container=SimpleNamespace(executor_timeout=900)),
+        )
+        _agent(tmp_path)._write_mcp_config()
+        cfg = json.loads((tmp_path / ".omp" / "mcp.json").read_text())
+        assert cfg["mcpServers"]["openscientist-tools"]["timeout"] == 1_020_000
+
     def test_inherited_env_is_referenced_by_name_not_value(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -415,12 +433,6 @@ class TestRunIteration:
         assert result.tool_calls == 1
         # Session id captured for continuity, and passed on the next turn.
         assert agent._session_id == "SID-abc123"
-        # Usage summed across the two assistant messages, additive per field.
-        usage = agent.total_tokens
-        assert usage.input_tokens == 18
-        assert usage.output_tokens == 24
-        assert usage.cache_read_tokens == 6
-        assert usage.cache_write_tokens == 3
         # Transcript translated through the OMP deserializer, in order.
         types = [type(e) for e in result.transcript]
         assert types == [UserPrompt, Reasoning, ToolCall, ToolResult, AssistantText]
@@ -567,24 +579,6 @@ class TestRunIteration:
             pytest.fail(f"grandchild {child_pid} survived the turn timeout")
 
     @pytest.mark.asyncio
-    async def test_timeout_still_records_token_usage(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The model consumed those tokens even though the turn was cut short, so
-        the partial stream has to be parsed rather than discarded."""
-        bin_path = tmp_path / "fake_omp"
-        _write_stub(bin_path, _STREAM)
-        monkeypatch.setenv("OPENSCIENTIST_OMP_BIN", str(bin_path))
-        monkeypatch.setenv("OMP_STUB_EMIT_FIRST", "1")
-        monkeypatch.setenv("OMP_STUB_SLEEP", "120")
-        monkeypatch.setattr("openscientist.agent.omp_agent._TURN_TIMEOUT_SECONDS", 1)
-        agent = _agent(tmp_path, system_prompt="SYS")
-
-        result = await agent.run_iteration("go")
-        assert result.outcome is TurnOutcome.TIMED_OUT
-        assert agent._token_usage.input_tokens > 0
-
-    @pytest.mark.asyncio
     async def test_closed_pipes_without_exit_still_time_out(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -670,9 +664,10 @@ class TestRunIteration:
 
 
 class TestAuthProvisioning:
-    """OMP_AUTH_HOST_PATH provisioning and PI_CODING_AGENT_DIR wiring."""
+    """The run's home is omp's ``PI_CODING_AGENT_DIR``; the vault is web-held and
+    no longer copied into it."""
 
-    def test_provisions_store_and_points_agent_dir(
+    def test_the_vault_is_not_copied_into_the_run_home(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from openscientist.settings import get_settings
@@ -680,28 +675,46 @@ class TestAuthProvisioning:
         src = tmp_path / "omp-store"
         src.mkdir()
         (src / "agent.db").write_text("db", encoding="utf-8")
-        (src / "agent.db-wal").write_text("wal", encoding="utf-8")
         (src / "config.yml").write_text("cfg", encoding="utf-8")
 
         monkeypatch.setenv("OMP_AUTH_HOST_PATH", str(src))
-        get_settings.cache_clear()
         job_dir = tmp_path / "job"
-        job_dir.mkdir()
+        # Without a launcher the run's home keeps its name inside the job dir.
+        home = job_dir / ".omp-home"
+        home.mkdir(parents=True)
+        env = {}
         try:
-            OmpAgent.provision_host_prelaunch(get_settings(), job_dir)
+            get_settings.cache_clear()
+            OmpAgent.provision_run_home(get_settings(), home)
+            agent = _agent(job_dir)
+            env = agent._build_subprocess_env()
         finally:
+            # Do not leak the vault-bearing settings into later tests.
             get_settings.cache_clear()
 
-        home = job_dir / ".omp-home"
-        assert (home / "agent.db").read_text() == "db"
-        assert (home / "config.yml").read_text() == "cfg"
-
-        agent = _agent(job_dir)
-        assert agent._build_subprocess_env()["PI_CODING_AGENT_DIR"] == str(home)
+        # The web holds the vault and signs for it; the home keeps no credential.
+        assert not (home / "agent.db").exists()
+        assert not (home / "config.yml").exists()
+        assert env["PI_CODING_AGENT_DIR"] == str(home)
 
     def test_no_provisioning_leaves_agent_dir_unset(self, tmp_path: Path) -> None:
         agent = _agent(tmp_path)
         assert "PI_CODING_AGENT_DIR" not in agent._build_subprocess_env()
+
+    def test_the_run_home_env_names_the_launcher_mount(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The launcher mounts the run home outside the job directory and names
+        the mount in this env, so omp's home never lands in the job directory."""
+        home = tmp_path / "run-home"
+        home.mkdir()
+        monkeypatch.setenv("OPENSCIENTIST_RUN_HOME", str(home))
+        job_dir = tmp_path / "job"
+        job_dir.mkdir()
+        (job_dir / ".omp-home").mkdir()
+        env = _agent(job_dir)._build_subprocess_env()
+        assert env["PI_CODING_AGENT_DIR"] == str(home)
+        assert not (job_dir / ".omp-home" / "models.yml").exists()
 
 
 class TestRoutingPrecedence:

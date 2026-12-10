@@ -9,19 +9,20 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Literal, TypedDict
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
-from openscientist.database.models import User
 from openscientist.database.models.job import Job as JobModel
-from openscientist.database.session import AsyncSessionLocal
-from openscientist.job.types import JobStatus
+from openscientist.database.retry import CONTAINER_DB_RETRY_SECONDS, retry_async
+from openscientist.database.session import SessionOpener, async_session_local
+from openscientist.job.status import status_update_statement
+from openscientist.job.types import FailedPhase
 from openscientist.knowledge_state import KnowledgeState
-from openscientist.ntfy import notify_job_status_change
-from openscientist.prompts.common import namespace_tool_mentions
+from openscientist.prompts.common import WRITING_STYLE, namespace_tool_mentions
 
 logger = logging.getLogger(__name__)
 
@@ -29,23 +30,24 @@ FEEDBACK_TIMEOUT_SECONDS = 15 * 60  # 15 minutes
 
 # Budgeting the report prompt against the model's context window. We reserve
 # tokens for the system prompt, tool definitions, the model's own output, and
-# the non-literature sections of the report prompt, then spend the rest on
-# literature abstracts. CHARS_PER_TOKEN is a conservative chars->tokens factor
-# (dense scientific text), so the char budget under-fills rather than overflows.
+# the outline's titles and counts, then spend the rest on the run's detailed
+# facts first and literature abstracts after. CHARS_PER_TOKEN is a conservative
+# chars->tokens factor (dense scientific text), so the char budget under-fills
+# rather than overflows.
 _REPORT_PROMPT_RESERVE_TOKENS = 12000
 _REPORT_PROMPT_CHARS_PER_TOKEN = 3.5
-_REPORT_PROMPT_MIN_ABSTRACT_CHARS = 2000
+_REPORT_PROMPT_MIN_OUTLINE_CHARS = 2000
 
 
-def _report_abstract_budget_chars(context_window_tokens: int) -> int:
-    """Char budget for literature abstracts, derived from the model's context.
+def _report_outline_budget_chars(context_window_tokens: int) -> int:
+    """Char budget for the outline's facts and abstracts, derived from the model's context.
 
     Pure function of the resolved window: the caller passes the agent's cached
     ``model_profile.context_window_tokens`` so this builder does no I/O.
     """
     spare_tokens = context_window_tokens - _REPORT_PROMPT_RESERVE_TOKENS
     return max(
-        _REPORT_PROMPT_MIN_ABSTRACT_CHARS,
+        _REPORT_PROMPT_MIN_OUTLINE_CHARS,
         int(spare_tokens * _REPORT_PROMPT_CHARS_PER_TOKEN),
     )
 
@@ -92,13 +94,7 @@ def build_initial_prompt(
             "executor.",
             tool_prefix,
         )
-        data_context = (
-            f"Data summary:\n"
-            f"- Files: {data_files}\n"
-            f"- Columns: {ks.data['data_summary'].get('columns', [])}\n"
-            f"- Samples: {ks.data['data_summary'].get('n_samples', 'Unknown')}\n"
-            f"{access_note}"
-        )
+        data_context = f"Data summary:\n- Files: {data_files}\n{access_note}"
     else:
         data_context = (
             "No data files provided. You may use literature search and computational methods."
@@ -224,13 +220,19 @@ def build_report_prompt(
         cards = build_figure_inventory(job_dir)
         figure_section = format_figure_inventory_prompt(cards)
 
+    from openscientist.report.icons import REPORT_ICONS
+
+    icon_lines = "\n".join(
+        f"     - `fa-{name}`: {meaning}" for name, meaning in REPORT_ICONS.items()
+    )
+
     return f"""All iterations are complete. Write the final report for this research question:
 
 {research_question}
 
 {_format_job_description_section(description)}
 
-{ks.get_report_outline(abstract_budget_chars=_report_abstract_budget_chars(context_window_tokens))}
+{ks.get_report_outline(budget_chars=_report_outline_budget_chars(context_window_tokens))}
 
 {figure_section}
 
@@ -254,28 +256,45 @@ Use the provided knowledge summary below for findings, hypotheses, literature,
 and iteration summaries.
 
 1. **Write the full report** to `{report_path}`.
-   The report should be comprehensive and detailed — typically 2,000+ words for
+   The report should be complete and detailed, typically 2,000+ words for
    a multi-iteration investigation.  Every section must contain its actual content.
 
 2. **Report structure:**
-   - **Summary** (2-3 paragraphs) — key takeaways for busy readers
-   - **Key Findings** — each finding with its statistical evidence, expanded into
+   - **Summary** (2-3 paragraphs): the main results for busy readers
+   - **Key Findings**: each finding with its statistical evidence, expanded into
      full prose paragraphs (not just bullet points from the knowledge state)
-   - **Mechanistic Model/Interpretation** — synthesize findings into a coherent
-     narrative; use ASCII diagrams or tables where helpful
-   - **Evidence Base** — key literature with PMID links and how each paper
-     supports or challenges your findings
+   - **Mechanistic Model/Interpretation**: synthesize findings into a coherent
+     narrative; use a Graphviz diagram or a table where helpful
+   - **Evidence Base**: the literature behind the findings, with PMID links and how
+     each paper supports or challenges your findings
    - **Limitations and Knowledge Gaps**
-   - **Proposed Follow-up Experiments/Actions** — concrete, actionable next steps
+   - **Proposed Follow-up Experiments/Actions**: concrete next steps
 
 3. **Formatting:**
    - Use markdown tables for comparative data and study results
+   - Draw a pathway, mechanism, causal chain or study flow as a Graphviz diagram in a
+     fenced ```dot block, never as ASCII art. Write a `digraph` with short node labels
+     (`\\n` breaks a long one) and arrows for effects. Use `rankdir=LR` when a node
+     branches into several, `rankdir=TB` for a single chain, and `style=dashed` for an
+     uncertain link. The page styles the boxes. For example:
+     ```dot
+     digraph model {{
+       rankdir=LR;
+       "Energy deficit" -> "Marrow hypoplasia" -> "WBC 3.9\\nALC 0.6";
+       "Energy deficit" -> "Micronutrient depletion" -> "Folate 3.1";
+     }}
+     ```
    - Include PMID links as `[PMID: 12345678](https://pubmed.ncbi.nlm.nih.gov/12345678/)`
    - Use proper heading hierarchy (h2 for sections, h3 for subsections)
    - Use **bold** for key terms, *italic* for paper titles
    - Lead with the answer, then provide evidence (inverted pyramid)
    - Quantify findings (e.g., "3 of 5 studies found...")
    - Acknowledge limitations and uncertainty clearly
+   - You may mark a status or a topic with a Font Awesome icon, written as raw HTML at
+     the start of a heading, list item or table cell, such as
+     `<i class="fa-solid fa-circle-check"></i> H1 is supported`. Use at most one icon
+     in each of those places, never one inside a sentence, and only these icons:
+{icon_lines}
 
 4. **Embedding figures (required):**
    - You MUST embed every available figure that supports a finding, using this syntax: `{{{{figure:filename.png|caption=Your caption here}}}}`
@@ -284,8 +303,10 @@ and iteration summaries.
    - Only reference figures listed in the "Available Figures" section above
 
 5. **Citation integrity:**
-   - For each finding, use the provided citation snippets as the basis for your references — do not re-derive which papers support which claims from the literature list
-   - Only attribute claims to papers based on the abstracts or citation snippets provided in the knowledge outline above — do not infer paper content from titles alone
+   - For each finding, use the provided citation snippets as the basis for your references, and do not re-derive which papers support which claims from the literature list
+   - Only attribute claims to papers based on the abstracts or citation snippets provided in the knowledge outline above, and do not infer paper content from titles alone
+
+{WRITING_STYLE}
 
 **Remember:** The content of `{report_path}` IS the deliverable the user receives.
 It must be a complete, self-contained document, not a summary or index. Writing this
@@ -378,24 +399,27 @@ def build_consensus_retry_prompt(research_question: str, *, tool_prefix: str) ->
 Calling that tool is the only action for this step."""
 
 
-def increment_ks_iteration(job_id: str) -> None:
+async def increment_ks_iteration(job_id: str) -> None:
     """Increment the persisted knowledge-state iteration counter."""
-    ks = KnowledgeState.load_from_database_sync(job_id)
+    ks = await KnowledgeState.load_from_database(job_id)
     ks.data["iteration"] += 1
-    ks.save_to_database_sync(job_id)
+    await ks.save_to_database(job_id)
 
 
 async def _get_job_status(job_id: str) -> str | None:
-    """Fetch current job status from the database."""
-    try:
-        async with AsyncSessionLocal(thread_safe=True) as session:
+    """Fetch current job status from the database, retrying a lost connection
+    for :data:`CONTAINER_DB_RETRY_SECONDS`."""
+
+    async def read() -> str | None:
+        async with async_session_local() as session:
             result = await session.execute(
                 select(JobModel.status).where(JobModel.id == UUID(job_id))
             )
             return result.scalar_one_or_none()
-    except Exception as e:
-        logger.warning("Failed to fetch status for job %s: %s", job_id, e)
-        return None
+
+    return await retry_async(
+        read, within=CONTAINER_DB_RETRY_SECONDS, what=f"reading the status of job {job_id}"
+    )
 
 
 def _parse_job_uuid(job_id: str) -> UUID | None:
@@ -411,108 +435,69 @@ async def _persist_job_status(
     job_uuid: UUID,
     status: str,
     error_message: str | None,
-) -> tuple[str | None, UUID | None, str | None, int, bool, str | None] | None:
-    old_status: str | None = None
-    owner_id: UUID | None = None
-    job_title: str | None = None
-    current_iteration = 1
-    ntfy_enabled = False
-    ntfy_topic: str | None = None
-
-    try:
-        async with AsyncSessionLocal(thread_safe=True) as session:
-            job_result = await session.execute(select(JobModel).where(JobModel.id == job_uuid))
-            job = job_result.scalar_one_or_none()
-            if job is None:
-                logger.warning("Cannot update status for missing job %s", job_id)
-                return None
-
-            old_status = job.status
-            if old_status != status:
-                job.status = status
-                await session.flush()
-            if error_message:
-                job.error_message = error_message
-
-            owner_id = job.owner_id
-            job_title = job.short_title or job.research_question
-            try:
-                current_iteration = int(job.current_iteration)
-                if current_iteration < 1:
-                    current_iteration = 1
-            except (TypeError, ValueError):
-                current_iteration = 1
-
-            if owner_id is not None:
-                user_result = await session.execute(
-                    select(User.ntfy_enabled, User.ntfy_topic).where(User.id == owner_id)
-                )
-                user_row = user_result.first()
-                if user_row:
-                    ntfy_enabled = bool(user_row.ntfy_enabled)
-                    ntfy_topic = user_row.ntfy_topic
-
-            await session.commit()
-    except Exception as e:
-        logger.warning("Failed to update status for job %s: %s", job_id, e)
-        return None
-
-    return old_status, owner_id, job_title, current_iteration, ntfy_enabled, ntfy_topic
-
-
-def _should_notify_awaiting_feedback(
-    *,
-    status: str,
-    old_status: str | None,
-    owner_id: UUID | None,
-    ntfy_enabled: bool,
-    job_title: str | None,
+    stop_note: str | None,
+    failed_phase: FailedPhase | None,
+    allowed_from: Collection[str],
+    open_session: SessionOpener,
+    retry_for: float,
 ) -> bool:
-    if status != JobStatus.AWAITING_FEEDBACK or old_status == JobStatus.AWAITING_FEEDBACK:
-        return False
-    return bool(owner_id and ntfy_enabled and job_title)
+    stmt = status_update_statement(
+        job_uuid,
+        status,
+        allowed_from=allowed_from,
+        error_message=error_message,
+        stop_note=stop_note,
+        failed_phase=failed_phase,
+    ).returning(JobModel.id)
+
+    async def write() -> bool:
+        async with open_session() as session:
+            if (await session.execute(stmt)).scalar_one_or_none() is None:
+                logger.info(
+                    "Job %s is not in %s, so it stays as it is", job_id, sorted(allowed_from)
+                )
+                return False
+            await session.commit()
+            return True
+
+    return await retry_async(write, within=retry_for, what=f"moving job {job_id} to {status}")
 
 
 async def update_job_status(
     job_dir: Path,
     status: str,
     error_message: str | None = None,
-) -> None:
-    """Update job status in the database and notify on feedback wait transitions."""
+    stop_note: str | None = None,
+    *,
+    failed_phase: FailedPhase | None = None,
+    allowed_from: Collection[str],
+    open_session: SessionOpener | None = None,
+    retry_for: float = CONTAINER_DB_RETRY_SECONDS,
+) -> bool:
+    """Move the job to ``status`` if it is in one of ``allowed_from``, in
+    ``open_session``, else the process's own login. Returns whether it applied.
+
+    ``error_message`` is written for failures, and ``stop_note`` for a job that
+    completed early at a budget limit. ``failed_phase`` overrides the phase a
+    failure records. A lost connection is retried for ``retry_for`` seconds
+    and then raised, as is any other database error."""
     job_id = job_dir.name
 
     job_uuid = _parse_job_uuid(job_id)
     if job_uuid is None:
-        return
+        return False
 
-    db_result = await _persist_job_status(job_id, job_uuid, status, error_message)
-    if db_result is None:
-        return
-
-    old_status, owner_id, job_title, current_iteration, ntfy_enabled, ntfy_topic = db_result
-    if not _should_notify_awaiting_feedback(
-        status=status,
-        old_status=old_status,
-        owner_id=owner_id,
-        ntfy_enabled=ntfy_enabled,
-        job_title=job_title,
-    ):
-        return
-
-    if owner_id is None or not job_title:
-        return
-
-    try:
-        await notify_job_status_change(
-            user_id=owner_id,
-            job_id=job_id,
-            job_title=job_title,
-            new_status="awaiting_feedback",
-            iteration=current_iteration,
-            ntfy_topic=ntfy_topic,
-        )
-    except Exception as e:
-        logger.warning("Failed to send awaiting_feedback notification for %s: %s", job_id, e)
+    return await _persist_job_status(
+        job_id,
+        job_uuid,
+        status,
+        error_message,
+        stop_note,
+        failed_phase,
+        allowed_from,
+        open_session or async_session_local,
+        retry_for,
+    )
 
 
 async def wait_for_feedback_or_timeout(
@@ -563,3 +548,21 @@ async def wait_for_feedback_or_timeout(
                 return {"outcome": "feedback", "feedback_text": str(latest["text"])}
 
         await asyncio.sleep(2)
+
+
+async def advance_discovery_iteration(job_id: str, finished: int) -> bool:
+    """Reserve the next turn atomically with an owner's pause or lower limit."""
+    async with async_session_local() as session:
+        result = await session.execute(
+            update(JobModel)
+            .where(
+                JobModel.id == UUID(job_id),
+                JobModel.status == "running",
+                JobModel.max_iterations > finished,
+            )
+            .values(current_iteration=finished + 1)
+            .returning(JobModel.id)
+        )
+        advanced = result.scalar_one_or_none() is not None
+        await session.commit()
+        return advanced

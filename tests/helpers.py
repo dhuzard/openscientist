@@ -5,12 +5,17 @@ These are separated from conftest.py so they can be imported without
 mypy resolution issues.
 """
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+import asyncio
+import os
+import time
+import tracemalloc
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openscientist.providers.base import ClaudeCompatible, CodexCompatible, CostInfo
 
@@ -35,7 +40,7 @@ class StubClaudeProvider(ClaudeCompatible):
     def get_cost_info(self, lookback_hours: int = 24) -> CostInfo:
         return CostInfo(
             provider_name=self.display_name,
-            total_spend_usd=None,
+            month_spend_usd=None,
             recent_spend_usd=None,
             recent_period_hours=lookback_hours,
         )
@@ -67,7 +72,7 @@ class StubCodexProvider(CodexCompatible):
     def get_cost_info(self, lookback_hours: int = 24) -> CostInfo:
         return CostInfo(
             provider_name=self.display_name,
-            total_spend_usd=None,
+            month_spend_usd=None,
             recent_spend_usd=None,
             recent_period_hours=lookback_hours,
         )
@@ -94,6 +99,24 @@ async def enable_rls(session: AsyncSession) -> None:
     await session.execute(text("SET ROLE openscientist_app"))
 
 
+async def advisory_lock_waiter(engine: AsyncEngine, deadline_seconds: float) -> int:
+    """The pid of a backend waiting on an advisory lock, polled until one waits.
+
+    Raises:
+        AssertionError: No backend waited within ``deadline_seconds``.
+    """
+    deadline = time.monotonic() + deadline_seconds
+    while time.monotonic() < deadline:
+        async with AsyncSession(engine) as db:
+            pid = await db.scalar(
+                text("SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted LIMIT 1")
+            )
+        if pid is not None:
+            return int(pid)
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"no backend waited on an advisory lock within {deadline_seconds} s")
+
+
 def fake_admin_session(session_obj: Any) -> Any:
     """Build an async context manager that yields the provided session.
 
@@ -106,3 +129,49 @@ def fake_admin_session(session_obj: Any) -> Any:
         yield session_obj
 
     return _ctx
+
+
+def sparse_file(path: Path, size: int) -> Path:
+    """A file whose apparent size is ``size`` but that holds no data behind
+    it, the way the agent would plant one with ``os.truncate``."""
+    path.write_bytes(b"")
+    os.truncate(path, size)
+    return path
+
+
+@contextmanager
+def bounded_peak(limit: int = 64 * 1024 * 1024) -> Iterator[None]:
+    """The block's peak of traced Python memory must grow by less than
+    ``limit`` bytes, which proves an oversized sparse file was refused by its
+    size instead of read into memory."""
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start()
+    _, peak_before = tracemalloc.get_traced_memory()
+    try:
+        yield
+    finally:
+        _, peak_after = tracemalloc.get_traced_memory()
+        if started:
+            tracemalloc.stop()
+    delta = peak_after - peak_before
+    assert delta < limit, f"the block's memory peak grew by {delta} bytes"
+
+
+def assert_names_a_build_command(message: str) -> None:
+    """``message`` tells the reader to build the missing images and names the
+    command that builds them."""
+    from openscientist.exceptions import BUILD_IMAGES_COMMAND
+
+    assert BUILD_IMAGES_COMMAND in message, message
+
+
+def isolate_nicegui_app_setup(monkeypatch: Any) -> None:
+    """Let the web app add middleware and exception handlers to NiceGUI's single
+    global app after an earlier test built its middleware stack, and drop what
+    it added at teardown."""
+    from nicegui import app
+
+    monkeypatch.setattr(app, "user_middleware", list(app.user_middleware))
+    monkeypatch.setattr(app, "exception_handlers", dict(app.exception_handlers))
+    monkeypatch.setattr(app, "middleware_stack", None)

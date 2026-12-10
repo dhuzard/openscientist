@@ -4,20 +4,37 @@ Tests for admin page functionality.
 Tests orphaned job management, user assignment, and job claiming.
 """
 
-from datetime import UTC
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openscientist.database.models import Job, User
+from openscientist.auth.fastapi_routes import _hash_token, generate_review_token
+from openscientist.database.models import Job, ReviewToken, Session, User
 from openscientist.database.rls import set_current_user
+from openscientist.job.types import JobStatus
+from openscientist.webapp_components.components.common import STATUS_COLORS
 from openscientist.webapp_components.pages.admin import (
-    _filter_users_for_admin_table,
+    _admin_user_page,
+    _build_admin_user_rows,
+    _dashboard_view,
+    _render_dashboard_job_groups,
+    _setup_admin_users_table,
     admin_page,
     delete_user,
+    revoke_review_token,
     set_user_approval_status,
+    set_user_priority_status,
+)
+from openscientist.webapp_components.utils.container_dashboard import (
+    DashboardData,
+    JobContainerGroup,
 )
 from tests.helpers import fake_admin_session
 
@@ -382,14 +399,8 @@ async def test_orphaned_jobs_sorted_by_creation(db_session: AsyncSession):
 
 
 @pytest.mark.asyncio
-async def test_set_user_approval_status_can_remove_approval(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-):
+async def test_set_user_approval_status_can_remove_approval(db_session: AsyncSession):
     """Admin helper can remove approval from an approved user."""
-    monkeypatch.setattr(
-        "openscientist.webapp_components.pages.admin.get_admin_session",
-        fake_admin_session(db_session),
-    )
 
     user = User(
         email="approved@example.com",
@@ -400,7 +411,7 @@ async def test_set_user_approval_status_can_remove_approval(
     await db_session.commit()
     await db_session.refresh(user)
 
-    success, message = await set_user_approval_status(user.id, is_approved=False)
+    success, message = await set_user_approval_status(db_session, user.id, is_approved=False)
 
     assert success is True
     assert message == "User approval removed successfully"
@@ -414,10 +425,6 @@ async def test_set_user_approval_status_rejects_self_unapprove(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ):
     """Admin helper should reject removing approval from the current user."""
-    monkeypatch.setattr(
-        "openscientist.webapp_components.pages.admin.get_admin_session",
-        fake_admin_session(db_session),
-    )
 
     user = User(
         email="self@example.com",
@@ -433,7 +440,7 @@ async def test_set_user_approval_status_rejects_self_unapprove(
         lambda: str(user.id),
     )
 
-    success, message = await set_user_approval_status(user.id, is_approved=False)
+    success, message = await set_user_approval_status(db_session, user.id, is_approved=False)
 
     assert success is False
     assert message == "You cannot remove your own approval"
@@ -443,14 +450,8 @@ async def test_set_user_approval_status_rejects_self_unapprove(
 
 
 @pytest.mark.asyncio
-async def test_set_user_approval_status_noop_when_already_pending(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-):
+async def test_set_user_approval_status_noop_when_already_pending(db_session: AsyncSession):
     """Admin helper should report noop when user is already pending."""
-    monkeypatch.setattr(
-        "openscientist.webapp_components.pages.admin.get_admin_session",
-        fake_admin_session(db_session),
-    )
 
     user = User(
         email="pending@example.com",
@@ -461,47 +462,162 @@ async def test_set_user_approval_status_noop_when_already_pending(
     await db_session.commit()
     await db_session.refresh(user)
 
-    success, message = await set_user_approval_status(user.id, is_approved=False)
+    success, message = await set_user_approval_status(db_session, user.id, is_approved=False)
 
     assert success is False
     assert message == "User is already pending"
 
 
 @pytest.mark.asyncio
-async def test_set_user_approval_status_handles_missing_user(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-):
+async def test_set_user_approval_status_handles_missing_user(db_session: AsyncSession):
     """Admin helper should return not found for unknown user IDs."""
-    monkeypatch.setattr(
-        "openscientist.webapp_components.pages.admin.get_admin_session",
-        fake_admin_session(db_session),
-    )
-
-    success, message = await set_user_approval_status(uuid4(), is_approved=False)
+    success, message = await set_user_approval_status(db_session, uuid4(), is_approved=False)
 
     assert success is False
     assert message == "User not found"
 
 
-def test_filter_users_for_admin_table_hides_current_user():
-    """Users table data should not include the currently logged-in admin."""
-    current_user = User(
-        id=uuid4(),
-        email="current@example.com",
-        name="Current Admin",
-    )
-    other_user = User(
-        id=uuid4(),
-        email="other@example.com",
-        name="Other User",
-    )
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_priority", [True, False])
+async def test_set_user_priority_status_sets_and_clears_the_flag(
+    db_session: AsyncSession, is_priority: bool
+):
+    user = User(email=f"priority-{uuid4().hex}@example.com", name="P", is_priority=not is_priority)
+    db_session.add(user)
+    await db_session.commit()
 
-    filtered = _filter_users_for_admin_table(
-        [current_user, other_user],
-        current_user_id=str(current_user.id),
-    )
+    success, _ = await set_user_priority_status(db_session, user.id, is_priority=is_priority)
 
-    assert [user.id for user in filtered] == [other_user.id]
+    assert success is True
+    await db_session.refresh(user)
+    assert user.is_priority is is_priority
+
+
+@pytest.mark.asyncio
+async def test_set_user_priority_status_reports_no_change(db_session: AsyncSession):
+    user = User(email=f"priority-{uuid4().hex}@example.com", name="P", is_priority=True)
+    db_session.add(user)
+    await db_session.commit()
+
+    success, _ = await set_user_priority_status(db_session, user.id, is_priority=True)
+
+    assert success is False
+    await db_session.refresh(user)
+    assert user.is_priority is True
+
+
+@pytest.mark.asyncio
+async def test_set_user_priority_status_handles_missing_user(db_session: AsyncSession):
+    success, message = await set_user_priority_status(db_session, uuid4(), is_priority=True)
+    assert success is False
+    assert message == "User not found"
+
+
+@pytest.mark.asyncio
+async def test_the_users_table_shows_who_is_a_priority_user(db_session: AsyncSession):
+    priority = User(email=f"p-{uuid4().hex}@example.com", name="P", is_priority=True)
+    regular = User(email=f"r-{uuid4().hex}@example.com", name="R")
+    db_session.add_all([priority, regular])
+    await db_session.commit()
+
+    rows = await _build_admin_user_rows(db_session, [priority, regular])
+
+    assert [row["is_priority"] for row in rows] == [True, False]
+
+
+def _table_events(reload_users: AsyncMock) -> dict[str, Callable[..., Any]]:
+    """Set up the users table and return its event handlers by event name."""
+    table = MagicMock()
+    _setup_admin_users_table(table, reload_users)
+    return {call.args[0]: call.args[1] for call in table.on.call_args_list}
+
+
+@pytest.mark.asyncio
+async def test_the_priority_buttons_change_a_users_priority(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(
+        "openscientist.webapp_components.utils.permissions.get_admin_session",
+        fake_admin_session(db_session),
+    )
+    monkeypatch.setattr(
+        "openscientist.webapp_components.utils.permissions.revalidate_admin_session",
+        AsyncMock(return_value=True),
+    )
+    user = User(email=f"buttons-{uuid4().hex}@example.com", name="B")
+    db_session.add(user)
+    await db_session.commit()
+    reload_users = AsyncMock()
+    with patch("openscientist.webapp_components.pages.admin.ui"):
+        events = _table_events(reload_users)
+        await events["prioritise-user"](SimpleNamespace(args={"id": str(user.id)}))
+        await db_session.refresh(user)
+        assert user.is_priority is True
+        await events["deprioritise-user"](SimpleNamespace(args={"id": str(user.id)}))
+        await db_session.refresh(user)
+        assert user.is_priority is False
+    assert reload_users.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", [{}, {"id": "not-a-uuid"}])
+async def test_a_priority_click_without_a_valid_user_changes_nothing(args: dict[str, str]):
+    reload_users = AsyncMock()
+    with (
+        patch("openscientist.webapp_components.pages.admin.ui") as mock_ui,
+        patch(
+            "openscientist.webapp_components.utils.permissions.get_admin_session",
+            side_effect=AssertionError("no user, so no database write"),
+        ),
+        patch(
+            "openscientist.webapp_components.utils.permissions.revalidate_admin_session",
+            AsyncMock(return_value=True),
+        ),
+    ):
+        events = _table_events(reload_users)
+        await events["prioritise-user"](SimpleNamespace(args=args))
+    mock_ui.notify.assert_called_once_with("Invalid user selection", color="negative")
+    reload_users.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_priority_change_tells_the_admin():
+    reload_users = AsyncMock()
+    with (
+        patch("openscientist.webapp_components.pages.admin.ui") as mock_ui,
+        patch(
+            "openscientist.webapp_components.pages.admin.set_user_priority_status",
+            side_effect=RuntimeError("database down"),
+        ),
+        patch(
+            "openscientist.webapp_components.utils.permissions.get_admin_session",
+            fake_admin_session(MagicMock()),
+        ),
+        patch(
+            "openscientist.webapp_components.utils.permissions.revalidate_admin_session",
+            AsyncMock(return_value=True),
+        ),
+    ):
+        events = _table_events(reload_users)
+        await events["prioritise-user"](SimpleNamespace(args={"id": str(uuid4())}))
+    mock_ui.notify.assert_called_once_with(
+        "Failed to change the user's priority. Check server logs.", color="negative"
+    )
+    reload_users.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_users_table_hides_the_admin_viewing_it(db_session: AsyncSession):
+    current_user = User(email=f"current-{uuid4().hex}@example.com", name="Current Admin")
+    other_user = User(email=f"other-{uuid4().hex}@example.com", name="Other User")
+    db_session.add_all([current_user, other_user])
+    await db_session.commit()
+
+    page = await _admin_user_page(db_session, str(current_user.id), search="", offset=0, limit=1000)
+
+    listed = {row["id"] for row in page.rows}
+    assert str(other_user.id) in listed
+    assert str(current_user.id) not in listed
 
 
 def test_admin_page_defaults_to_users_tab():
@@ -513,19 +629,15 @@ def test_admin_page_defaults_to_users_tab():
 
 
 @pytest.mark.asyncio
-async def test_delete_user_removes_user(db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch):
+async def test_delete_user_removes_user(db_session: AsyncSession):
     """delete_user should remove the user from the database."""
-    monkeypatch.setattr(
-        "openscientist.webapp_components.pages.admin.get_admin_session",
-        fake_admin_session(db_session),
-    )
 
     user = User(email="deleteme@example.com", name="Delete Me")
     db_session.add(user)
     await db_session.commit()
     await db_session.refresh(user)
 
-    success, message = await delete_user(user.id)
+    success, message = await delete_user(db_session, user.id)
 
     assert success is True
     assert message == "User deleted successfully"
@@ -539,10 +651,6 @@ async def test_delete_user_rejects_self_delete(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ):
     """delete_user should prevent admins from deleting themselves."""
-    monkeypatch.setattr(
-        "openscientist.webapp_components.pages.admin.get_admin_session",
-        fake_admin_session(db_session),
-    )
 
     user = User(email="selfadmin@example.com", name="Self Admin")
     db_session.add(user)
@@ -554,7 +662,7 @@ async def test_delete_user_rejects_self_delete(
         lambda: str(user.id),
     )
 
-    success, message = await delete_user(user.id)
+    success, message = await delete_user(db_session, user.id)
 
     assert success is False
     assert message == "You cannot delete your own account"
@@ -564,28 +672,17 @@ async def test_delete_user_rejects_self_delete(
 
 
 @pytest.mark.asyncio
-async def test_delete_user_handles_missing_user(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-):
+async def test_delete_user_handles_missing_user(db_session: AsyncSession):
     """delete_user should return not found for unknown user IDs."""
-    monkeypatch.setattr(
-        "openscientist.webapp_components.pages.admin.get_admin_session",
-        fake_admin_session(db_session),
-    )
-
-    success, message = await delete_user(uuid4())
+    success, message = await delete_user(db_session, uuid4())
 
     assert success is False
     assert message == "User not found"
 
 
 @pytest.mark.asyncio
-async def test_delete_user_orphans_jobs(db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch):
+async def test_delete_user_orphans_jobs(db_session: AsyncSession):
     """Deleting a user should orphan their jobs (SET NULL on owner_id)."""
-    monkeypatch.setattr(
-        "openscientist.webapp_components.pages.admin.get_admin_session",
-        fake_admin_session(db_session),
-    )
 
     user = User(email="jobowner@example.com", name="Job Owner")
     db_session.add(user)
@@ -603,9 +700,101 @@ async def test_delete_user_orphans_jobs(db_session: AsyncSession, monkeypatch: p
     await db_session.refresh(job)
     job_id = job.id
 
-    success, _ = await delete_user(user.id)
+    success, _ = await delete_user(db_session, user.id)
     assert success is True
 
     result = await db_session.execute(select(Job).where(Job.id == job_id))
     orphaned_job = result.scalar_one()
     assert orphaned_job.owner_id is None
+
+
+async def _create_redeemed_reviewer(
+    db_session: AsyncSession, test_admin_user: User
+) -> tuple[User, ReviewToken]:
+    """A redeemed review token with a live reviewer session."""
+    reviewer = User(
+        email="reviewer-0000000000000000@review.local",
+        name="Reviewer 1",
+        is_approved=True,
+    )
+    db_session.add(reviewer)
+    await db_session.commit()
+    await db_session.refresh(reviewer)
+
+    token = ReviewToken(
+        token_hash=_hash_token(generate_review_token()),
+        label="Reviewer 1",
+        created_by_id=test_admin_user.id,
+        redeemed_at=datetime.now(UTC),
+        redeemed_by_id=reviewer.id,
+    )
+    db_session.add(token)
+    session, session_token = Session.issue(
+        user_id=reviewer.id,
+        expires_at=datetime.now(UTC) + timedelta(days=1),
+    )
+    db_session.add(session)
+    await db_session.commit()
+    await db_session.refresh(token)
+    return reviewer, token
+
+
+@pytest.mark.asyncio
+async def test_revoke_review_token_ends_the_reviewer_sessions(
+    db_session: AsyncSession,
+    test_admin_user: User,
+) -> None:
+    """Revoking a redeemed token deletes the reviewer's live sessions."""
+    reviewer, token = await _create_redeemed_reviewer(db_session, test_admin_user)
+
+    success, _ = await revoke_review_token(db_session, token.id)
+
+    assert success is True
+    await db_session.refresh(token)
+    assert token.is_active is False
+    result = await db_session.execute(select(Session.id).where(Session.user_id == reviewer.id))
+    assert result.scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_delete_user_revokes_their_review_token(
+    db_session: AsyncSession,
+    test_admin_user: User,
+) -> None:
+    """Deleting a redeemed reviewer revokes the token, so it cannot mint a new account."""
+    reviewer, token = await _create_redeemed_reviewer(db_session, test_admin_user)
+
+    success, _ = await delete_user(db_session, reviewer.id)
+
+    assert success is True
+    await db_session.refresh(token)
+    assert token.is_active is False
+    result = await db_session.execute(select(User).where(User.id == reviewer.id))
+    assert result.scalar_one_or_none() is None
+    result = await db_session.execute(select(Session.id).where(Session.user_id == reviewer.id))
+    assert result.scalars().all() == []
+
+
+def _dashboard_badge_color(status: str) -> str:
+    group = JobContainerGroup(
+        job_id=str(uuid4()),
+        title="Q?",
+        status=status,
+        owner_email="o@example.org",
+        current_iteration=1,
+        max_iterations=3,
+    )
+    with patch("openscientist.webapp_components.pages.admin.ui") as mock_ui:
+        data = DashboardData(docker_available=True, job_groups=[group])
+        _render_dashboard_job_groups(_dashboard_view(data))
+    (badge,) = [c for c in mock_ui.badge.call_args_list if c.args == (status,)]
+    return str(badge.kwargs["color"])
+
+
+@pytest.mark.parametrize("status", list(JobStatus))
+def test_the_container_dashboard_colours_a_status_like_every_other_page(status: JobStatus):
+    assert _dashboard_badge_color(status.value) == STATUS_COLORS[status]
+
+
+def test_the_container_dashboard_shows_an_unknown_status_in_grey():
+    assert _dashboard_badge_color("archived") == "gray"

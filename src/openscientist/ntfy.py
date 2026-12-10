@@ -13,8 +13,9 @@ from uuid import UUID
 import httpx
 from sqlalchemy import select
 
-from openscientist.database.models import User
-from openscientist.database.session import AsyncSessionLocal
+from openscientist.admin_settings import costs_visible, hide_cost_amounts
+from openscientist.database.models import Administrator, User
+from openscientist.database.session import thread_safe_admin_session
 from openscientist.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -25,14 +26,14 @@ NTFY_BASE_URL = "https://ntfy.sh"
 async def get_user_ntfy_settings(user_id: UUID) -> tuple[bool, str | None]:
     """Get a user's ntfy settings from the database.
 
-    Uses thread-safe session to avoid event loop conflicts when called from
-    worker threads.
+    Runs as the admin login in a thread-safe session, because it is called from
+    worker threads that act for no user.
 
     Returns:
         Tuple of (ntfy_enabled, ntfy_topic). If user not found, returns (False, None).
     """
     try:
-        async with AsyncSessionLocal(thread_safe=True) as session:
+        async with thread_safe_admin_session() as session:
             stmt = select(User.ntfy_enabled, User.ntfy_topic).where(User.id == user_id)
             result = await session.execute(stmt)
             row = result.first()
@@ -47,14 +48,14 @@ async def get_user_ntfy_settings(user_id: UUID) -> tuple[bool, str | None]:
 async def ensure_user_has_topic(user_id: UUID) -> str | None:
     """Ensure a user has an ntfy topic, creating one if needed.
 
-    Uses thread-safe session to avoid event loop conflicts when called from
-    worker threads.
+    Runs as the admin login in a thread-safe session, because it is called from
+    worker threads that act for no user.
 
     Returns:
         The user's ntfy topic, or None if unable to create/retrieve.
     """
     try:
-        async with AsyncSessionLocal(thread_safe=True) as session:
+        async with thread_safe_admin_session() as session:
             stmt = select(User).where(User.id == user_id)
             result = await session.execute(stmt)
             user = result.scalar_one_or_none()
@@ -113,6 +114,9 @@ async def send_notification(
     Returns:
         True if notification was sent successfully, False otherwise
     """
+    if get_settings().airgap.enabled:
+        return False
+
     if not topic:
         logger.warning("No ntfy topic provided, skipping notification")
         return False
@@ -153,12 +157,30 @@ async def notify_job_started(topic: str, job_id: str, title: str, base_url: str)
     )
 
 
-async def notify_job_completed(topic: str, job_id: str, title: str, base_url: str) -> bool:
+async def _notification_message(topic: str, message: str | None) -> str | None:
+    if message is None or await costs_visible(False):
+        return message
+    async with thread_safe_admin_session() as session:
+        administrator = await session.scalar(
+            select(Administrator.user_id)
+            .join(User, User.id == Administrator.user_id)
+            .where(User.ntfy_topic == topic)
+        )
+    return message if administrator is not None else hide_cost_amounts(message)
+
+
+async def notify_job_completed(
+    topic: str, job_id: str, title: str, base_url: str, stop_note: str | None = None
+) -> bool:
     """Send notification when a job completes successfully."""
+    stop_note = await _notification_message(topic, stop_note)
+    message = f"Your job '{title}' has completed successfully."
+    if stop_note:
+        message = f"Your job '{title}' has completed: {stop_note}"
     return await send_notification(
         topic=topic,
         title="Job Completed",
-        message=f"Your job '{title}' has completed successfully.",
+        message=message,
         priority="default",
         tags=["white_check_mark"],
         click_url=f"{base_url}/job/{job_id}",
@@ -167,6 +189,7 @@ async def notify_job_completed(topic: str, job_id: str, title: str, base_url: st
 
 async def notify_job_failed(topic: str, job_id: str, title: str, error: str, base_url: str) -> bool:
     """Send notification when a job fails."""
+    error = await _notification_message(topic, error) or ""
     short_error = error[:100] + "..." if len(error) > 100 else error
     return await send_notification(
         topic=topic,
@@ -182,6 +205,7 @@ async def notify_job_cancelled(
     topic: str, job_id: str, title: str, reason: str | None, base_url: str
 ) -> bool:
     """Send notification when a job is cancelled."""
+    reason = await _notification_message(topic, reason)
     msg = f"Your job '{title}' was cancelled."
     if reason:
         msg += f" Reason: {reason}"
@@ -191,6 +215,21 @@ async def notify_job_cancelled(
         message=msg,
         priority="default",
         tags=["warning"],
+        click_url=f"{base_url}/job/{job_id}",
+    )
+
+
+async def notify_job_budget_hold(
+    topic: str, job_id: str, title: str, reason: str, base_url: str
+) -> bool:
+    """Send notification when a queued job is held by a budget limit."""
+    reason = await _notification_message(topic, reason) or ""
+    return await send_notification(
+        topic=topic,
+        title="Job Waiting on Budget",
+        message=f"Your job '{title}' is waiting to start: {reason}",
+        priority="default",
+        tags=["hourglass"],
         click_url=f"{base_url}/job/{job_id}",
     )
 
@@ -217,6 +256,7 @@ async def notify_job_status_change(
     error_message: str | None = None,
     cancellation_reason: str | None = None,
     iteration: int | None = None,
+    stop_note: str | None = None,
     ntfy_topic: str | None = None,
 ) -> bool:
     """Send notification for a job status change if user has ntfy enabled.
@@ -265,7 +305,7 @@ async def notify_job_status_change(
     if new_status == "running":
         return await notify_job_started(topic, job_id, short_title, base_url)
     if new_status == "completed":
-        return await notify_job_completed(topic, job_id, short_title, base_url)
+        return await notify_job_completed(topic, job_id, short_title, base_url, stop_note)
     if new_status == "failed":
         return await notify_job_failed(
             topic, job_id, short_title, error_message or "Unknown error", base_url

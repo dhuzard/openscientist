@@ -1,5 +1,6 @@
 """Tests for openscientist.artifact_packager module."""
 
+import json
 import stat
 import zipfile
 
@@ -8,6 +9,8 @@ import pytest
 from openscientist.artifact_packager import (
     EXCLUDED_FILES_MANIFEST,
     MAX_ARTIFACT_FILE_SIZE_BYTES,
+    PROVENANCE_FILE,
+    artifact_file,
     create_artifacts_zip_file,
 )
 
@@ -19,6 +22,36 @@ def _open_zip(job_dir) -> zipfile.ZipFile:
 
 
 class TestCreateArtifactsZipFile:
+    @pytest.mark.parametrize("public_reader", [False, True])
+    def test_crate_inventory_describes_only_exported_members(self, tmp_path, public_reader):
+        from urllib.parse import unquote
+
+        (tmp_path / "data").mkdir()
+        (tmp_path / "data" / "private.csv").write_text("private")
+        (tmp_path / "a #.csv").write_text("result")
+        (tmp_path / "ro-crate-metadata.json").write_text("untrusted")
+        archive = tmp_path / "download.zip"
+        create_artifacts_zip_file(tmp_path, archive, "j1", {"agent_harness": "omp"}, public_reader)
+        with zipfile.ZipFile(archive) as zf:
+            assert zf.namelist().count("ro-crate-metadata.json") == 1
+            graph = json.loads(zf.read("ro-crate-metadata.json"))["@graph"]
+            root = next(entity for entity in graph if entity["@id"] == "./")
+            parts = {unquote(part["@id"]) for part in root["hasPart"]}
+            assert parts == set(zf.namelist()) - {"ro-crate-metadata.json"}
+            assert ("data/private.csv" in parts) == (not public_reader)
+            assert "a%20%23.csv" in {entity["@id"] for entity in graph}
+            assert "provenance.json" in parts
+            assert {
+                unquote(entity["@id"]): int(entity["contentSize"])
+                for entity in graph
+                if entity["@type"] == "File"
+            } == {
+                member.filename: member.file_size
+                for member in zf.infolist()
+                if member.filename != "ro-crate-metadata.json"
+            }
+        assert artifact_file(tmp_path, "ro-crate-metadata.json", public_reader) is None
+
     def test_creates_valid_zip(self, tmp_path):
         (tmp_path / "report.md").write_text("# Report")
         (tmp_path / "config.json").write_text('{"job_id": "j1"}')
@@ -76,6 +109,20 @@ class TestCreateArtifactsZipFile:
         assert "report.md" in names
         assert not any(n == ".omp" or n.startswith(".omp/") for n in names)
         assert not any(n == ".omp-home" or n.startswith(".omp-home/") for n in names)
+
+    def test_chat_turn_files_never_reach_the_archive(self, tmp_path):
+        """A chat turn's request and response carry the owner's conversation, so
+        neither the archive nor the single-file route may ship them."""
+        (tmp_path / ".chat_request_ab12cd34.json").write_text('{"history": ["secret"]}')
+        (tmp_path / ".chat_response_ab12cd34.json").write_text('{"output": "secret"}')
+        (tmp_path / "report.md").write_text("# Report")
+
+        with _open_zip(tmp_path) as zf:
+            names = zf.namelist()
+        assert "report.md" in names
+        assert not any(n.startswith(".chat_") for n in names)
+        assert artifact_file(tmp_path, ".chat_request_ab12cd34.json") is None
+        assert artifact_file(tmp_path, ".chat_response_ab12cd34.json") is None
 
     def test_no_excluded_directory_ever_reaches_the_archive(self, tmp_path):
         """Guards the denylist itself: every entry must actually be pruned, so a
@@ -148,7 +195,7 @@ class TestCreateArtifactsZipFile:
 
     def test_empty_directory(self, tmp_path):
         with _open_zip(tmp_path) as zf:
-            assert zf.namelist() == []
+            assert zf.namelist() == ["ro-crate-metadata.json"]
 
     def test_unreadable_file_skipped(self, tmp_path):
         good = tmp_path / "good.txt"
@@ -184,6 +231,7 @@ class TestOversizedFileExclusion:
             names = zf.namelist()
             assert "data/small.csv" in names
             assert "data/huge_reference_data.jsonl" not in names
+            assert "huge_reference_data" not in zf.read("ro-crate-metadata.json").decode()
             assert EXCLUDED_FILES_MANIFEST in names
             manifest = zf.read(EXCLUDED_FILES_MANIFEST).decode()
             assert "data/huge_reference_data.jsonl" in manifest
@@ -217,3 +265,33 @@ class TestManifestNameCollision:
             manifest = zf.read(EXCLUDED_FILES_MANIFEST).decode()
             assert "huge.bin" in manifest
             assert "not the real manifest" not in manifest
+
+
+class TestRunProvenance:
+    """The archive carries the environment the run recorded, from the database."""
+
+    _RECORDED = {"openscientist_commit": "abc123def456", "agent_harness": "omp"}
+
+    def test_the_zip_carries_the_recorded_environment(self, tmp_path):
+        (tmp_path / "report.md").write_text("# Report")
+        archive_path = tmp_path / "artifacts.zip"
+        create_artifacts_zip_file(tmp_path, archive_path, "j1", version_info=self._RECORDED)
+        with zipfile.ZipFile(archive_path) as zf:
+            assert json.loads(zf.read(PROVENANCE_FILE)) == self._RECORDED
+
+    def test_a_run_that_recorded_nothing_adds_no_provenance(self, tmp_path):
+        (tmp_path / "report.md").write_text("# Report")
+        with _open_zip(tmp_path) as zf:
+            assert PROVENANCE_FILE not in zf.namelist()
+
+    def test_a_provenance_file_the_agent_wrote_is_not_shipped(self, tmp_path):
+        """The job directory is agent-writable, so only the database's record counts."""
+        (tmp_path / PROVENANCE_FILE).write_text('{"openscientist_commit": "forged"}')
+        archive_path = tmp_path / "artifacts.zip"
+        create_artifacts_zip_file(tmp_path, archive_path, "j1", version_info=self._RECORDED)
+        with zipfile.ZipFile(archive_path) as zf:
+            assert zf.namelist().count(PROVENANCE_FILE) == 1
+            assert json.loads(zf.read(PROVENANCE_FILE)) == self._RECORDED
+        with _open_zip(tmp_path) as zf:
+            assert PROVENANCE_FILE not in zf.namelist()
+        assert artifact_file(tmp_path, PROVENANCE_FILE) is None

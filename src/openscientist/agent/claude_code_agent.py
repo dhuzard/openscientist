@@ -1,13 +1,7 @@
-"""
-ClaudeCodeAgent — drives the claude-agent-sdk for Claude-compatible providers.
+"""ClaudeCodeAgent, driving the claude-agent-sdk for Claude-compatible providers.
 
-The claude-agent-sdk provides automatic tool-use loops, built-in tools
-(Bash, file read/write), and the full Claude Code capability set.
-
-The agent sources its model from ``provider.claude_model_name()`` and
-applies ``provider.claude_sdk_env()`` to the environment so the SDK's
-bundled CLI routes to the correct backend (Anthropic, CBORG, Vertex,
-Bedrock, Foundry).
+The SDK's bundled CLI routes to the provider's backend via
+``provider.claude_sdk_env()`` applied to the subprocess environment.
 """
 
 from __future__ import annotations
@@ -37,12 +31,12 @@ from openscientist.agent.base import (
     AgentBackend,
     AgentConfig,
     IterationResult,
-    TokenUsage,
     TurnOutcome,
 )
 from openscientist.agent.mcp_specs import StdioMcpServerSpec
+from openscientist.exec_broker_client import tool_call_limit_seconds
 from openscientist.providers.base import ClaudeCompatible
-from openscientist.transcript import CLAUDE
+from openscientist.transcript import CLAUDE, TranscriptEntry
 
 if TYPE_CHECKING:
     from openscientist.database.models import Skill
@@ -50,12 +44,38 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: The Messages API refuses a request over 32 MB, so a larger tool result
+#: never reaches the model.
+_API_REQUEST_MAX_BYTES = 32 * 1024 * 1024
+#: The CLI writes a Read result into its stream-json line twice: as the tool
+#: result for the model and as the raw result for the SDK.
+_RESULT_COPIES_PER_MESSAGE = 2
+#: The largest stream-json message the session reads: any tool result the API
+#: could take, in both copies, with room for the message around them. A few
+#: such messages fit well inside the agent container's memory limit.
+MAX_MESSAGE_BYTES = _RESULT_COPIES_PER_MESSAGE * _API_REQUEST_MAX_BYTES + 1024 * 1024
 
-# ---------------------------------------------------------------------------
+#: Opens the prompt of a turn retried after a tool result outgrew the session.
+OVERSIZED_RESULT_NOTE = (
+    "Your previous attempt at this turn stopped because one tool result was too large "
+    "to pass back to you. Do not Read large files directly: view an attached image "
+    "through its copy in `previews/`, read documents with `read_document`, and analyse "
+    "data files with `execute_code`."
+)
+
+
+class _OversizedMessageError(Exception):
+    """The SDK dropped the session over a message past ``MAX_MESSAGE_BYTES``."""
+
+    def __init__(self, tool_calls: int, transcript: list[TranscriptEntry]) -> None:
+        super().__init__("a tool result passed the message bound")
+        self.tool_calls = tool_calls
+        self.transcript = transcript
+
+
 # Monkey-patch: make the SDK's message parser tolerant of unknown types
-# (e.g. rate_limit_event added in newer API versions).  Without this the
-# SDK raises MessageParseError and kills the entire agentic loop.
-# ---------------------------------------------------------------------------
+# (e.g. rate_limit_event added in newer API versions). Without this the SDK
+# raises MessageParseError and kills the entire agentic loop.
 def _install_parse_message_patch() -> None:
     """Wrap ``claude_agent_sdk._internal.message_parser.parse_message``
     so that unknown message types return a lightweight sentinel instead of
@@ -110,43 +130,16 @@ class _IterationState:
     final_output: str = ""
 
 
-def _usage_field(payload: object, name: str) -> object:
-    """Read ``name`` off a usage payload that may be a dict or a typed object.
-
-    The SDK hands over model objects, while cached transcripts and tests hand over
-    the wire dicts, and both reach the usage mapper.
-    """
-    if isinstance(payload, dict):
-        return payload.get(name)
-    return getattr(payload, name, None)
-
-
-def _usage_int(payload: object, name: str) -> int:
-    value = _usage_field(payload, name)
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, (int, float)):
-        return int(value)
-    return 0
-
-
 _install_parse_message_patch()
 
 
 class ClaudeCodeAgent(AbstractAgent[ClaudeCompatible]):
-    """
-    Agent that wraps the claude-agent-sdk ClaudeSDKClient.
+    """Agent that wraps the claude-agent-sdk ``ClaudeSDKClient``.
 
-    Tools come from the standalone ``openscientist_tools`` package, spawned
-    as a stdio subprocess MCP server that the SDK manages. The SDK handles
-    the agentic loop internally.
-
-    The client is connected lazily on first ``run_iteration`` call and
-    kept alive for conversation continuity across iterations.  Pass
-    ``reset_session=True`` to disconnect and start a fresh session.
-
-    ``AgentConfig.model_override`` lets callers route a single run to a
-    different model than the provider's default (used by in-page chat).
+    Tools come from the standalone ``openscientist_tools`` package, spawned as a
+    stdio subprocess MCP server. The client is connected lazily on the first
+    ``run_iteration`` and kept alive across iterations. ``reset_session=True``
+    starts a fresh session.
     """
 
     def __init__(self, config: AgentConfig, provider: ClaudeCompatible) -> None:
@@ -175,8 +168,9 @@ class ClaudeCodeAgent(AbstractAgent[ClaudeCompatible]):
         return cls.system_prompt()
 
     async def prepare_job_workspace(self, *, use_hypotheses: bool = False) -> None:
-        # Claude's rich per-job CLAUDE.md is always written; skills follow.
-        self._write_job_claude_md(use_hypotheses=use_hypotheses)
+        # Claude's rich per-job CLAUDE.md is written for every discovery run; skills follow.
+        if not self._config.planner:
+            self._write_job_claude_md(use_hypotheses=use_hypotheses)
         await super().prepare_job_workspace(use_hypotheses=use_hypotheses)
 
     def _write_job_claude_md(self, *, use_hypotheses: bool = False) -> None:
@@ -210,24 +204,8 @@ class ClaudeCodeAgent(AbstractAgent[ClaudeCompatible]):
         self._provider.setup_environment()
 
     @classmethod
-    def chat_system_prompt(cls, base_system_prompt: str) -> str:
-        # Claude reads chat guidance from .claude/CLAUDE.md (written by
-        # write_chat_context), so the system prompt is the base unchanged.
-        return base_system_prompt
-
-    def write_chat_context(self) -> None:
-        # Identity substitution keeps the file content the packaged template.
-        from openscientist.prompts.common import render_chat_context
-
-        claude_dir = self._config.job_dir / ".claude"
-        claude_dir.mkdir(parents=True, exist_ok=True)
-        (claude_dir / "CLAUDE.md").write_text(
-            render_chat_context(self.prompt_fragments()), encoding="utf-8"
-        )
-
-    @classmethod
     def chat_model_override(cls) -> str | None:
-        # ANTHROPIC_CHAT_MODEL escape hatch: route chat to a different model
+        # ANTHROPIC_CHAT_MODEL escape hatch, routing chat to a different model
         # than discovery (e.g. when the discovery model rejects chat prompts).
         from openscientist.settings import get_settings
 
@@ -240,7 +218,7 @@ class ClaudeCodeAgent(AbstractAgent[ClaudeCompatible]):
         _tool_input: dict[str, Any],
         _context: ToolPermissionContext,
     ) -> PermissionResultAllow:
-        """Auto-approve all tool use — agent runs autonomously."""
+        """Auto-approve all tool use. The agent runs autonomously."""
         return PermissionResultAllow()
 
     def _stderr_callback(self, line: str) -> None:
@@ -258,8 +236,7 @@ class ClaudeCodeAgent(AbstractAgent[ClaudeCompatible]):
         from the agent container plus the per-job overlays).
         """
         config = self._config
-        env = dict(os.environ)
-        env.update(self._job_env_overlay(config.job_dir))
+        env = super()._subprocess_env(config.job_dir)
         if config.data_file is None:
             env.pop("OPENSCIENTIST_DATA_FILE", None)
         if not config.data_files:
@@ -268,7 +245,11 @@ class ClaudeCodeAgent(AbstractAgent[ClaudeCompatible]):
 
     def _build_options(self) -> ClaudeAgentOptions:
         """Build ClaudeAgentOptions with tools exposed via the standalone
-        `openscientist_tools` subprocess MCP server."""
+        `openscientist_tools` subprocess MCP server. An air-gapped run gets no
+        WebSearch, which asks the provider to search and which the LLM proxy
+        refuses, and no WebFetch, which the firewall stops."""
+        from openscientist.settings import get_settings
+
         job_dir = self._config.job_dir
 
         spec = StdioMcpServerSpec(
@@ -278,9 +259,24 @@ class ClaudeCodeAgent(AbstractAgent[ClaudeCompatible]):
             env=self._build_subprocess_env(),
             cwd=str(job_dir),
         )
+        cli_env: dict[str, str] = {}
+        # A code run sends nothing until it returns, so the CLI's idle watchdog must outlast it.
+        cli_env["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] = str(tool_call_limit_seconds() * 1000)
+        if self._config.chat:
+            cli_env["CLAUDE_CODE_DISABLE_ATTACHMENTS"] = "1"
+        # A buffered tool argument arrives only once the model has finished
+        # it, so one long Write sends nothing for minutes and the CLI's idle
+        # watchdog aborts the call.
+        if self._provider.streams_tool_input:
+            cli_env["CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING"] = "1"
 
         return ClaudeAgentOptions(
             system_prompt=self._config.system_prompt,
+            tools=["Read", "Grep", "Glob"] if self._config.chat else None,
+            disallowed_tools=["WebSearch", "WebFetch"] if get_settings().airgap.enabled else [],
+            setting_sources=[] if self._config.chat else None,
+            skills=[] if self._config.chat else None,
+            env=cli_env,
             mcp_servers={
                 "openscientist-tools": cast(McpStdioServerConfig, spec.to_sdk_config()),
             },
@@ -288,7 +284,8 @@ class ClaudeCodeAgent(AbstractAgent[ClaudeCompatible]):
             can_use_tool=self._allow_all_tools,
             cwd=str(job_dir),
             stderr=self._stderr_callback,
-            extra_args={},
+            extra_args={"strict-mcp-config": None} if self._config.chat else {},
+            max_buffer_size=MAX_MESSAGE_BYTES,
         )
 
     def _apply_provider_env(self) -> None:
@@ -312,42 +309,6 @@ class ClaudeCodeAgent(AbstractAgent[ClaudeCompatible]):
             await self._client.disconnect()
             self._client = None
             logger.info("Session reset — client disconnected")
-
-    @staticmethod
-    def _usage_from_payload(usage: object) -> TokenUsage:
-        """Normalize Anthropic SDK usage payloads (object or dict) to TokenUsage.
-
-        Anthropic's shape is already additive: ``input_tokens`` excludes cached
-        input, and ``cache_creation_input_tokens`` / ``cache_read_input_tokens``
-        are independent buckets.
-
-        ``cache_creation_input_tokens`` is the sum of the per-lifetime counts in
-        ``cache_creation``, and a one-hour write bills at twice the input rate
-        against 1.25x for five minutes, so the one-hour portion is split off into
-        its own bucket. It is clamped to the total so the two stay disjoint.
-
-        ``reasoning_tokens`` is always 0 on this path because the Anthropic API
-        does not expose a separate count for extended-thinking tokens; they are
-        billed inside ``output_tokens``.
-        """
-        cache_write_total = _usage_int(usage, "cache_creation_input_tokens")
-        write_1h = min(
-            _usage_int(_usage_field(usage, "cache_creation"), "ephemeral_1h_input_tokens"),
-            cache_write_total,
-        )
-        return TokenUsage(
-            input_tokens=_usage_int(usage, "input_tokens"),
-            output_tokens=_usage_int(usage, "output_tokens"),
-            cache_write_tokens=cache_write_total - write_1h,
-            cache_write_1h_tokens=write_1h,
-            cache_read_tokens=_usage_int(usage, "cache_read_input_tokens"),
-        )
-
-    def _record_usage(self, message: object) -> None:
-        """Accumulate token usage from any SDK message carrying usage info."""
-        usage = getattr(message, "usage", None)
-        if usage:
-            self._token_usage += self._usage_from_payload(usage)
 
     @staticmethod
     def _tool_use_item(block: ToolUseBlock, tool_call_count: int) -> dict[str, object]:
@@ -389,8 +350,6 @@ class ClaudeCodeAgent(AbstractAgent[ClaudeCompatible]):
         """Process one streamed SDK message."""
         if isinstance(message, _Sentinel):
             return
-
-        self._record_usage(message)
 
         if isinstance(message, ResultMessage):
             if message.result:
@@ -468,13 +427,39 @@ class ClaudeCodeAgent(AbstractAgent[ClaudeCompatible]):
         *,
         reset_session: bool = False,
     ) -> IterationResult:
-        """
-        Run one iteration via the SDK's bidirectional client.
+        """Run one iteration via the SDK's bidirectional client.
 
-        The client stays connected across iterations for conversation
-        continuity.  When reset_session=True, the old client is
-        disconnected and a fresh one is created.
+        A tool result past ``MAX_MESSAGE_BYTES`` ends the session. The turn
+        then runs once more in a fresh session told to avoid the large file,
+        and fails with a plain reason only when that overflows too.
         """
+        try:
+            return await self._run_turn(prompt, reset_session=reset_session)
+        except _OversizedMessageError as first:
+            logger.warning(
+                "A tool result passed the %d byte message bound after %d tool calls; "
+                "retrying the turn in a fresh session",
+                MAX_MESSAGE_BYTES,
+                first.tool_calls,
+            )
+        await self.shutdown()
+        try:
+            return await self._run_turn(f"{OVERSIZED_RESULT_NOTE}\n\n{prompt}", reset_session=True)
+        except _OversizedMessageError as second:
+            await self.shutdown()
+            return IterationResult(
+                outcome=TurnOutcome.FAILED,
+                output="",
+                tool_calls=second.tool_calls,
+                transcript=second.transcript,
+                error=(
+                    "A tool result was too large for the agent session (over "
+                    f"{MAX_MESSAGE_BYTES / (1024 * 1024):g} MiB in one message), "
+                    "also after a retry in a fresh session."
+                ),
+            )
+
+    async def _run_turn(self, prompt: str, *, reset_session: bool) -> IterationResult:
         await self._reset_session_if_requested(reset_session)
         self._stderr_lines.clear()
         state = _IterationState()
@@ -485,6 +470,10 @@ class ClaudeCodeAgent(AbstractAgent[ClaudeCompatible]):
             async for message in client.receive_response():
                 self._handle_stream_message(message, state)
         except Exception as e:
+            if "exceeded maximum buffer size" in str(e):
+                raise _OversizedMessageError(
+                    state.tool_call_count, CLAUDE.deserialize(state.transcript)
+                ) from e
             return self._iteration_failure_result(e, state)
 
         api_error = self._api_error_result(state)

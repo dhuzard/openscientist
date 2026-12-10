@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import logging
 import re
-from pathlib import Path
+
+from openscientist.job_files import JobFile, JobFileError
 
 logger = logging.getLogger(__name__)
 
@@ -64,15 +65,25 @@ def _parse_params(raw: str) -> dict[str, str]:
     return params
 
 
-def _resolve_image_src(image_path: Path, use_base64: bool) -> str:
-    """Return image src attribute — either file:// URI or base64 data URI."""
-    if use_base64:
+def _resolve_image_src(image: JobFile, use_base64: bool) -> str | None:
+    """Return image src attribute — either a base64 data URI or a file:// URI,
+    or None when the figure grew past its size cap while it was read.
+
+    The figure bytes are read from the fd the file was opened on, so a link
+    planted over the file afterwards cannot redirect the embed. Takes
+    ownership of the handle and closes it."""
+    with image:
+        if not use_base64:
+            return image.path.as_uri()
         import base64
 
-        data = image_path.read_bytes()
+        try:
+            data = image.read_all()
+        except JobFileError:
+            logger.warning("Figure grew past its size cap while read: %s", image.path)
+            return None
         b64 = base64.b64encode(data).decode("ascii")
         return f"data:image/png;base64,{b64}"
-    return image_path.as_uri()
 
 
 def strip_figure_tags(markdown: str) -> str:

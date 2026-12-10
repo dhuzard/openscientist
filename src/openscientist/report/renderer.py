@@ -14,9 +14,13 @@ from pathlib import Path
 import jinja2
 import markdown as md  # type: ignore[import-untyped]
 
+from openscientist.artifact_packager import MAX_ARTIFACT_FILE_SIZE_BYTES
+from openscientist.job_files import read_job_file_text
+from openscientist.report.diagrams import DiagramExtension
+from openscientist.report.icons import icon_css, uses_icons
 from openscientist.report.md_figure_ext import FigureExtension
 from openscientist.report.processor import isolate_figure_tags
-from openscientist.webapp_components.ui_components import transform_pmid_references
+from openscientist.webapp_components.components.badges import transform_pmid_references
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +45,8 @@ def render_report_html(
     job_dir: Path,
     *,
     embed_images: bool = False,
+    run_environment: str | None = None,
+    public_reader: bool = False,
 ) -> str:
     """Convert markdown report to styled HTML with embedded figures.
 
@@ -49,11 +55,23 @@ def render_report_html(
         job_dir: Root job directory (parent of provenance/).
         embed_images: If False, use file:// paths (for WeasyPrint PDF).
             If True, use base64 data URIs (for web UI display).
+        run_environment: The run's recorded environment, shown in the footer.
+        public_reader: Embed only the files the artifacts ZIP gives a reader who
+            has the job only because it is public.
 
     Returns:
         Complete HTML document as a string.
     """
-    raw_markdown = markdown_path.read_text(encoding="utf-8")
+    # The job directory is agent-writable, so the markdown is read through the
+    # symlink-safe walk; a planted link is a missing report. The size cap keeps
+    # a sparse file the agent plants from reaching the web's memory.
+    raw_markdown = read_job_file_text(
+        job_dir,
+        markdown_path.relative_to(job_dir).as_posix(),
+        max_size=MAX_ARTIFACT_FILE_SIZE_BYTES,
+    )
+    if raw_markdown is None:
+        raise FileNotFoundError(f"Markdown report not found: {markdown_path}")
     provenance_dir = job_dir / "provenance"
 
     # 1. Apply PMID badge transforms (before markdown conversion,
@@ -75,14 +93,17 @@ def render_report_html(
             FigureExtension(
                 provenance_dir=str(provenance_dir),
                 use_base64=embed_images,
+                public_reader=public_reader,
             ),
+            DiagramExtension(),
         ],
     )
 
     # 4. Wrap in styled template
-    css = _load_css()
+    css = _load_css() + (f"\n{icon_css()}" if uses_icons(body_html) else "")
     template = _load_template()
     return template.render(
         body=body_html,
         css=css,
+        run_environment=run_environment,
     )

@@ -2,13 +2,12 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from openscientist.agent.claude_code_agent import ClaudeCodeAgent
 from openscientist.agent.codex_agent import CodexAgent
-from openscientist.prompts import (
-    build_discovery_prompt,
-    format_skills_list,
-    generate_job_claude_md,
-)
+from openscientist.agent.omp_agent import OmpAgent
+from openscientist.prompts import generate_job_claude_md
 
 
 class TestSystemPrompt:
@@ -82,17 +81,25 @@ class TestBackendJobDocs:
             assert "plt.show()" in doc
             assert "do not call `plt.savefig()`" in doc
 
-    def test_codex_doc_has_no_phantom_skills_refs(self):
+    def test_codex_doc_has_no_phantom_skills_dir(self):
         """Codex gets skills via its own ## Skills injection, so the codex prompt
-        must not name the nonexistent search_skills tool or a phantom skills dir.
-        The Claude path keeps search_skills (it has the .claude/skills files)."""
+        must not point at a skills directory it does not have."""
         for txt in (
             CodexAgent.job_doc(use_hypotheses=True, phenix_available=True),
             CodexAgent.system_prompt(),
         ):
-            assert "search_skills" not in txt
             assert "skills/` directory provided to you" not in txt
-        assert "search_skills" in generate_job_claude_md(use_hypotheses=True, phenix_available=True)
+
+    @pytest.mark.parametrize("agent", [ClaudeCodeAgent, CodexAgent, OmpAgent])
+    def test_no_backend_names_the_unregistered_search_skills_tool(self, agent):
+        """No MCP server registers a search_skills tool, so no prompt may send an
+        agent to it."""
+        for txt in (
+            agent.job_doc(use_hypotheses=True, phenix_available=True),
+            agent.job_doc(use_hypotheses=False, phenix_available=False),
+            agent.system_prompt(),
+        ):
+            assert "search_skills" not in txt
 
     def test_codex_doc_respects_use_hypotheses_flag(self):
         with_h = CodexAgent.job_doc(use_hypotheses=True)
@@ -143,14 +150,6 @@ class TestRenderChatContext:
     substitution path so the chat agent is never told about tools/paths its
     backend lacks."""
 
-    def test_claude_chat_context_is_identity(self):
-        from openscientist.prompts.claude import CLAUDE_FRAGMENTS
-        from openscientist.prompts.common import read_chat_template, render_chat_context
-
-        # Claude fragments are identity substitutions: the rendered context is
-        # the packaged template verbatim.
-        assert render_chat_context(CLAUDE_FRAGMENTS) == read_chat_template()
-
     def test_codex_chat_context_drops_claude_vocabulary(self):
         ctx = CodexAgent.chat_doc()
         assert "Claude's" not in ctx
@@ -159,100 +158,71 @@ class TestRenderChatContext:
         assert "execute_code" in ctx
 
 
-class TestBuildDiscoveryPrompt:
-    """Tests for discovery prompt construction."""
+_AGENTS = (ClaudeCodeAgent, CodexAgent, OmpAgent)
+_EM_DASH = "\u2014"
 
-    def test_first_iteration_shows_first_iteration_guidance(self):
-        prompt = build_discovery_prompt(
-            knowledge_graph_summary="## Summary",
-            iteration=1,
-            max_iterations=20,
+
+def _report_prompt() -> str:
+    from openscientist.knowledge_state import KnowledgeState
+    from openscientist.orchestrator.iteration import build_report_prompt
+
+    return build_report_prompt(
+        "Does X bind Y?", KnowledgeState("job", "Does X bind Y?", 3), context_window_tokens=131072
+    )
+
+
+class TestWritingStyle:
+    """Every model turn that writes text for the scientist carries the writing
+    rules, and no prompt models the em dash the rules forbid."""
+
+    @pytest.mark.parametrize("agent", _AGENTS)
+    def test_the_discovery_doc_carries_the_rules(self, agent) -> None:
+        from openscientist.prompts.common import WRITING_STYLE
+
+        doc = agent.job_doc(use_hypotheses=True, phenix_available=True)
+        assert WRITING_STYLE in doc
+        assert "{{WRITING_STYLE}}" not in doc
+
+    @pytest.mark.parametrize("agent", _AGENTS)
+    def test_the_chat_doc_carries_the_rules(self, agent) -> None:
+        from openscientist.prompts.common import WRITING_STYLE
+
+        doc = agent.chat_doc()
+        assert WRITING_STYLE in doc
+        assert "{{WRITING_STYLE}}" not in doc
+
+    def test_the_report_prompt_carries_the_rules(self) -> None:
+        from openscientist.prompts.common import WRITING_STYLE
+
+        assert WRITING_STYLE in _report_prompt()
+
+    def test_the_rules_cover_text_figures_and_the_em_dash(self) -> None:
+        from openscientist.prompts.common import WRITING_STYLE
+
+        assert "U+2014" in WRITING_STYLE
+        for figure_text in ("titles", "axis labels", "legends"):
+            assert figure_text in WRITING_STYLE
+
+    @pytest.mark.parametrize("agent", _AGENTS)
+    def test_no_prompt_uses_an_em_dash(self, agent) -> None:
+        from openscientist.knowledge_state import KnowledgeState
+        from openscientist.orchestrator.iteration import (
+            build_consensus_prompt,
+            build_initial_prompt,
+            build_iteration_prompt,
+            build_report_retry_prompt,
         )
-        assert "first iteration" in prompt.lower()
-        assert "Iteration 1/20" in prompt
 
-    def test_early_iteration_shows_exploration_phase(self):
-        prompt = build_discovery_prompt(
-            knowledge_graph_summary="## Summary",
-            iteration=3,
-            max_iterations=20,
-        )
-        assert "early exploration phase" in prompt.lower()
-
-    def test_middle_iteration_shows_deep_investigation(self):
-        prompt = build_discovery_prompt(
-            knowledge_graph_summary="## Summary",
-            iteration=8,
-            max_iterations=20,
-        )
-        assert "deep investigation phase" in prompt.lower()
-
-    def test_late_iteration_shows_approaching_limit(self):
-        prompt = build_discovery_prompt(
-            knowledge_graph_summary="## Summary",
-            iteration=18,
-            max_iterations=20,
-        )
-        assert "approaching the iteration limit" in prompt.lower()
-
-    def test_skills_option_shown_when_provided(self):
-        prompt = build_discovery_prompt(
-            knowledge_graph_summary="## Summary",
-            iteration=1,
-            max_iterations=10,
-            skills_available="- hypothesis-generation\n- result-interpretation",
-        )
-        assert "Option F: Use Skill" in prompt
-        assert "hypothesis-generation" in prompt
-
-    def test_skills_option_hidden_when_not_provided(self):
-        prompt = build_discovery_prompt(
-            knowledge_graph_summary="## Summary",
-            iteration=1,
-            max_iterations=10,
-        )
-        assert "Option F" not in prompt
-
-    def test_knowledge_graph_summary_included(self):
-        prompt = build_discovery_prompt(
-            knowledge_graph_summary="## KG: Found 5 findings",
-            iteration=5,
-            max_iterations=20,
-        )
-        assert "KG: Found 5 findings" in prompt
-
-    def test_save_iteration_summary_reminder_at_end(self):
-        prompt = build_discovery_prompt(
-            knowledge_graph_summary="## Summary",
-            iteration=1,
-            max_iterations=10,
-        )
-        assert "save_iteration_summary" in prompt
-
-
-class TestFormatSkillsList:
-    """Tests for skills list formatting."""
-
-    def test_empty_skills(self):
-        assert format_skills_list({}) == ""
-
-    def test_single_skill(self):
-        skills = {"hypothesis-generation": {"description": "Generate hypotheses"}}
-        result = format_skills_list(skills)
-        assert "hypothesis-generation" in result
-        assert "Generate hypotheses" in result
-        assert "Available skills:" in result
-
-    def test_multiple_skills(self):
-        skills = {
-            "hypothesis-generation": {"description": "Generate hypotheses"},
-            "result-interpretation": {"description": "Interpret results"},
+        ks = KnowledgeState("job", "Does X bind Y?", 3)
+        prompts = {
+            "system": agent.system_prompt(),
+            "discovery doc": agent.job_doc(use_hypotheses=True, phenix_available=True),
+            "chat doc": agent.chat_doc(),
+            "initial": build_initial_prompt("Q", 3, ["d.csv"], ks, tool_prefix=""),
+            "iteration": build_iteration_prompt(2, 3, ks, "More on Y", tool_prefix=""),
+            "report": _report_prompt(),
+            "report retry": build_report_retry_prompt("Q", ks, context_window_tokens=131072),
+            "consensus": build_consensus_prompt("Q", tool_prefix=""),
         }
-        result = format_skills_list(skills)
-        assert "hypothesis-generation" in result
-        assert "result-interpretation" in result
-
-    def test_missing_description(self):
-        skills = {"my-skill": {}}
-        result = format_skills_list(skills)
-        assert "No description" in result
+        for name, prompt in prompts.items():
+            assert _EM_DASH not in prompt, f"the {name} prompt uses an em dash"

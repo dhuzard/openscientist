@@ -1,26 +1,87 @@
 """Login page with OAuth authentication."""
 
-from nicegui import app, ui
+import logging
+from urllib.parse import quote
 
+from nicegui import ui
+from starlette.responses import RedirectResponse
+
+from openscientist.auth.middleware import (
+    HOME_PATH,
+    _is_local_path,
+    _store_authenticated_user,
+    get_session_token,
+    redirect_to,
+    validate_session,
+)
 from openscientist.auth.oauth import is_mock_auth_enabled, is_oauth_configured
+from openscientist.database.retry import is_connection_error
 from openscientist.settings import get_settings
-from openscientist.webapp_components.ui_components import (
+from openscientist.webapp_components.components.banners import render_alert_banner
+from openscientist.webapp_components.components.common import (
     OPENSCIENTIST_THINKING_SVG,
-    render_alert_banner,
     render_project_resource_links,
 )
 
+logger = logging.getLogger(__name__)
+
 _TOKEN_ERROR_MESSAGES: dict[str, tuple[str, str]] = {
+    "sign_in_expired": (
+        "Sign-in Expired",
+        "Your sign-in expired, please try again",
+    ),
     "token_invalid": (
         "Invalid Review Link",
         "This review link is invalid, expired, or has been revoked.",
     ),
+    "email_verification_required": (
+        "Email Not Verified",
+        "The provider has not verified the email address of your account, so "
+        "this sign-in was refused. Verify the address with the provider and "
+        "sign in again.",
+    ),
 }
 
 
+def _next_target() -> str | None:
+    """The page this login visit carries in its ``next`` parameter, when it
+    stays on this site."""
+    try:
+        next_path = ui.context.client.request.query_params.get("next")
+    except Exception:
+        logger.debug("Could not read the next parameter", exc_info=True)
+        return None
+    return next_path if _is_local_path(next_path) else None
+
+
+def _sign_in_url(route: str, next_target: str | None) -> str:
+    """A sign-in route's URL, carrying the page the visitor asked for."""
+    if next_target is None:
+        return route
+    return f"{route}?next={quote(next_target)}"
+
+
 @ui.page("/login")
-def login_page(error: str | None = None) -> None:
-    """Login page with OAuth support."""
+async def login_page(error: str | None = None) -> RedirectResponse | None:
+    """Login page with OAuth support.
+
+    A visitor whose login cookie is still valid is sent on by the server to
+    the page they asked for. The per-browser storage alone signs nobody in,
+    since it outlives an expired cookie.
+    """
+    session_token = get_session_token()
+    next_target = _next_target()
+    if session_token:
+        try:
+            user_info = await validate_session(session_token)
+        except Exception as e:
+            if not is_connection_error(e):
+                raise
+            logger.warning("Could not verify the login cookie while building /login: %s", e)
+            user_info = None
+        if user_info is not None:
+            _store_authenticated_user(user_info)
+            return redirect_to(next_target or HOME_PATH)
 
     # Check if OAuth is configured
     settings = get_settings()
@@ -28,13 +89,8 @@ def login_page(error: str | None = None) -> None:
     google_enabled = bool(settings.auth.google_client_id)
     github_enabled = bool(settings.auth.github_client_id)
     orcid_enabled = bool(settings.auth.orcid_client_id)
+    oidc_enabled = bool(settings.auth.oidc_client_id)
     mock_enabled = is_mock_auth_enabled()
-
-    # Check if already authenticated (from return redirect)
-    if app.storage.user.get("authenticated"):
-        return_to = app.storage.user.pop("return_to", "/")
-        ui.navigate.to(return_to)
-        return
 
     # Show token error banner if present
     if error and error in _TOKEN_ERROR_MESSAGES:
@@ -88,7 +144,11 @@ def login_page(error: str | None = None) -> None:
             # Google OAuth button
             if google_enabled:
                 with (
-                    ui.button(on_click=lambda: ui.navigate.to("/auth/google/login"))
+                    ui.button(
+                        on_click=lambda: ui.navigate.to(
+                            _sign_in_url("/auth/google/login", next_target)
+                        )
+                    )
                     .classes("w-full login-btn")
                     .style(
                         "background-color: #4285f4; color: white; "
@@ -110,7 +170,11 @@ def login_page(error: str | None = None) -> None:
             # GitHub OAuth button
             if github_enabled:
                 with (
-                    ui.button(on_click=lambda: ui.navigate.to("/auth/github/login"))
+                    ui.button(
+                        on_click=lambda: ui.navigate.to(
+                            _sign_in_url("/auth/github/login", next_target)
+                        )
+                    )
                     .classes("w-full login-btn")
                     .style(
                         "background-color: #24292e; color: white; "
@@ -129,7 +193,11 @@ def login_page(error: str | None = None) -> None:
             # ORCID OAuth button
             if orcid_enabled:
                 with (
-                    ui.button(on_click=lambda: ui.navigate.to("/auth/orcid/login"))
+                    ui.button(
+                        on_click=lambda: ui.navigate.to(
+                            _sign_in_url("/auth/orcid/login", next_target)
+                        )
+                    )
                     .classes("w-full login-btn")
                     .style(
                         "background-color: #A6CE39; color: white; "
@@ -145,12 +213,34 @@ def login_page(error: str | None = None) -> None:
                     ui.element("div").classes("w-px h-5 bg-white/40 mx-3")
                     ui.label("Continue with ORCID")
 
+            if oidc_enabled:
+                with (
+                    ui.button(
+                        on_click=lambda: ui.navigate.to(
+                            _sign_in_url("/auth/oidc/login", next_target)
+                        )
+                    )
+                    .classes("w-full login-btn")
+                    .style(
+                        "background-color: #334155; color: white; "
+                        "justify-content: flex-start; padding-left: 12px;"
+                    ),
+                    ui.row().classes("items-center w-full"),
+                ):
+                    ui.icon("key", size="20px")
+                    ui.element("div").classes("w-px h-5 bg-white/40 mx-3")
+                    ui.label(f"Continue with {settings.auth.oidc_display_name}")
+
             # Mock OAuth buttons (dev mode only)
             if mock_enabled:
                 ui.separator().classes("my-2")
                 ui.label("Development Mode").classes("text-xs text-gray-500 text-center w-full")
                 with (
-                    ui.button(on_click=lambda: ui.navigate.to("/auth/mock/login"))
+                    ui.button(
+                        on_click=lambda: ui.navigate.to(
+                            _sign_in_url("/auth/mock/login", next_target)
+                        )
+                    )
                     .classes("w-full login-btn")
                     .style("justify-content: flex-start; padding-left: 12px;")
                     .props("color=orange"),
@@ -161,7 +251,11 @@ def login_page(error: str | None = None) -> None:
                     ui.label("Mock Login (Dev Only)")
 
                 with (
-                    ui.button(on_click=lambda: ui.navigate.to("/auth/mock/admin-login"))
+                    ui.button(
+                        on_click=lambda: ui.navigate.to(
+                            _sign_in_url("/auth/mock/admin-login", next_target)
+                        )
+                    )
                     .classes("w-full login-btn")
                     .style("justify-content: flex-start; padding-left: 12px;")
                     .props("color=red"),
@@ -188,3 +282,4 @@ def login_page(error: str | None = None) -> None:
 
         ui.separator().classes("w-full my-1")
         render_project_resource_links()
+    return None

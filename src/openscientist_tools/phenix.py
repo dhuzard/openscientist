@@ -1,13 +1,14 @@
 """Standalone Phenix structural biology tools (`run_phenix_tool`,
 `compare_structures`, `parse_alphafold_confidence`).
 
-All three register only when `check_phenix_available()` is true, mirroring
-the in-process gate. The function bodies are defined unconditionally so
-tests can import and call them regardless of the env state.
+All three register only when `_phenix_installed()` is true. The function
+bodies are defined unconditionally so tests can import and call them
+regardless of the env state.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -17,18 +18,33 @@ from typing import Any
 
 from openscientist.knowledge_state import KnowledgeState
 from openscientist.phenix_setup import setup_phenix_env
+from openscientist.settings import phenix_installation_ok
+from openscientist_tools.job_paths import OutsideJobDirError, resolve_job_file
 from openscientist_tools.server import mcp
 from openscientist_tools.state import STATE
 
 logger = logging.getLogger(__name__)
 
 
+def _resolve_phenix_file(filename: str) -> Path:
+    """Resolve job-relative paths, with bare filenames rooted in ``data/``."""
+    path = Path(filename)
+    if not filename or path.name in ("", ".", "..") or path.name.startswith("-"):
+        raise OutsideJobDirError(filename)
+    if not path.is_absolute():
+        root = STATE.job_dir / "data" if filename == path.name else STATE.job_dir
+        path = root / path
+    return resolve_job_file(path, STATE.job_dir)
+
+
 def _resolve_phenix_file_paths(input_files: list[str]) -> tuple[list[str], str | None]:
-    """Resolve input filenames under the job's data directory."""
-    data_dir = STATE.job_dir / "data"
+    """Resolve regular files inside the job directory."""
     resolved_files: list[str] = []
     for filename in input_files:
-        file_path = data_dir / filename
+        try:
+            file_path = _resolve_phenix_file(filename)
+        except (OutsideJobDirError, OSError):
+            return [], f"❌ File not readable inside the job directory ({filename})"
         if not file_path.exists():
             return [], f"❌ Error: File not found: {filename}"
         resolved_files.append(str(file_path))
@@ -65,14 +81,14 @@ def _format_phenix_output(
     return "".join(output_parts)
 
 
-def _log_phenix_execution(
+async def _log_phenix_execution(
     tool_name: str,
     input_files: list[str],
     description: str,
     success: bool,
 ) -> None:
     """Record Phenix tool execution in knowledge state."""
-    ks = KnowledgeState.load_from_database_sync(STATE.job_id)
+    ks = await KnowledgeState.load_from_database(STATE.job_id)
     ks.log_analysis(
         action="run_phenix_tool",
         tool_name=tool_name,
@@ -80,10 +96,10 @@ def _log_phenix_execution(
         description=description,
         success=success,
     )
-    ks.save_to_database_sync(STATE.job_id)
+    await ks.save_to_database(STATE.job_id)
 
 
-def _run_phenix_tool_impl(
+async def _run_phenix_tool_impl(
     tool_name: str,
     input_files: list[str],
     arguments: dict[str, object] | None = None,
@@ -100,7 +116,8 @@ def _run_phenix_tool_impl(
 
     cmd = _build_phenix_command(tool_name, resolved_files, arguments)
     try:
-        result = subprocess.run(
+        result = await asyncio.to_thread(
+            subprocess.run,
             cmd,
             env=phenix_env,
             capture_output=True,
@@ -115,7 +132,7 @@ def _run_phenix_tool_impl(
     except (OSError, subprocess.SubprocessError) as e:
         return f"❌ Error running {tool_name}: {e}"
 
-    _log_phenix_execution(
+    await _log_phenix_execution(
         tool_name=tool_name,
         input_files=input_files,
         description=description,
@@ -173,7 +190,7 @@ def _load_pae_entry_count(pae_path: Path) -> int | None:
     return 1
 
 
-def run_phenix_tool(
+async def run_phenix_tool(
     tool_name: str,
     input_files: list[str],
     arguments: dict[str, Any] | None = None,
@@ -188,14 +205,14 @@ def run_phenix_tool(
 
     Args:
         tool_name: Name of Phenix tool (e.g., "phenix.clashscore")
-        input_files: List of PDB/mmCIF file paths (relative to job data directory)
+        input_files: Job-relative PDB/mmCIF paths, or bare names inside ``data/``.
         arguments: Optional dict of command-line arguments
         description: What you're investigating
 
     Returns:
         Tool output (stdout/stderr, parsed results if available)
     """
-    return _run_phenix_tool_impl(
+    return await _run_phenix_tool_impl(
         tool_name=tool_name,
         input_files=input_files,
         arguments=arguments,
@@ -203,19 +220,21 @@ def run_phenix_tool(
     )
 
 
-def compare_structures(experimental_pdb: str, predicted_pdb: str, description: str = "") -> str:
+async def compare_structures(
+    experimental_pdb: str, predicted_pdb: str, description: str = ""
+) -> str:
     """Compare experimental and predicted protein structures using Phenix.
 
     Args:
-        experimental_pdb: Experimental structure file (relative to job data dir)
-        predicted_pdb: Predicted structure file (relative to job data dir)
+        experimental_pdb: Job-relative structure path, or a bare name inside ``data/``.
+        predicted_pdb: Job-relative structure path, or a bare name inside ``data/``.
         description: What you're investigating
 
     Returns:
         Alignment results with RMSD values and statistics
     """
     desc = description or "Comparing experimental and predicted structures"
-    result = _run_phenix_tool_impl(
+    result = await _run_phenix_tool_impl(
         tool_name="phenix.superpose_pdbs",
         input_files=[experimental_pdb, predicted_pdb],
         description=desc,
@@ -233,14 +252,16 @@ def parse_alphafold_confidence(alphafold_pdb: str, pae_json: str | None = None) 
     """Extract AlphaFold confidence metrics (pLDDT) from a PDB file.
 
     Args:
-        alphafold_pdb: AlphaFold PDB file (relative to job data dir)
-        pae_json: Optional PAE JSON file
+        alphafold_pdb: Job-relative PDB path, or a bare name inside ``data/``.
+        pae_json: Optional job-relative PAE path, or a bare name inside ``data/``.
 
     Returns:
         Per-residue confidence scores and summary statistics
     """
-    data_dir = STATE.job_dir / "data"
-    pdb_path = data_dir / alphafold_pdb
+    try:
+        pdb_path = _resolve_phenix_file(alphafold_pdb)
+    except (OutsideJobDirError, OSError):
+        return f"❌ File not readable inside the job directory ({alphafold_pdb})"
 
     if not pdb_path.exists():
         return f"❌ Error: File not found: {alphafold_pdb}"
@@ -278,7 +299,11 @@ def parse_alphafold_confidence(alphafold_pdb: str, pae_json: str | None = None) 
 
     if pae_json:
         try:
-            pae_count = _load_pae_entry_count(data_dir / pae_json)
+            pae_path = _resolve_phenix_file(pae_json)
+        except (OutsideJobDirError, OSError):
+            return f"❌ File not readable inside the job directory ({pae_json})"
+        try:
+            pae_count = _load_pae_entry_count(pae_path)
         except (OSError, ValueError, json.JSONDecodeError) as e:
             return f"❌ Error parsing AlphaFold file: {e}"
         if pae_count is not None:
@@ -288,16 +313,11 @@ def parse_alphafold_confidence(alphafold_pdb: str, pae_json: str | None = None) 
 
 
 def _phenix_installed() -> bool:
-    """Direct PHENIX_PATH env-var probe.
-
-    Avoids `openscientist.phenix_setup.check_phenix_available`, which
-    routes through `get_settings()` and crashes at module import when
-    `DATABASE_URL` is not set yet.
-    """
+    """Probe PHENIX_PATH directly, since `get_settings()` fails at import without `DATABASE_URL`."""
     phenix_path = os.environ.get("PHENIX_PATH")
     if not phenix_path:
         return False
-    return (Path(phenix_path) / "bin" / "phenix.about").is_file()
+    return phenix_installation_ok(phenix_path)
 
 
 if _phenix_installed():

@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openscientist.database.models import (
     AnalysisLog,
+    AnalysisLogOutput,
     APIKey,
     CostRecord,
     Finding,
@@ -119,7 +120,7 @@ async def test_api_key_creation(db_session: AsyncSession, test_user: User):
 async def test_session_creation(db_session: AsyncSession, test_user: User):
     """Test creating a user session."""
     expires_at = datetime.now(UTC) + timedelta(days=7)
-    session = DBSession(
+    session, _ = DBSession.issue(
         user_id=test_user.id,
         expires_at=expires_at,
     )
@@ -238,9 +239,7 @@ async def test_literature_creation(db_session: AsyncSession, test_job: Job):
         title="Important Paper",
         authors="Smith et al.",
         year=2026,
-        doi="10.1234/test.2026",
         abstract="This is a test abstract",
-        relevance_score=0.95,
     )
     db_session.add(literature)
     await db_session.commit()
@@ -248,7 +247,6 @@ async def test_literature_creation(db_session: AsyncSession, test_job: Job):
 
     assert isinstance(literature.id, UUID)
     assert literature.title == "Important Paper"
-    assert literature.relevance_score == 0.95
 
 
 @pytest.mark.asyncio
@@ -261,17 +259,20 @@ async def test_analysis_log_creation(db_session: AsyncSession, test_job: Job):
         action_type="code_execution",
         description="Executed analysis code",
         input_data={"code": "print('hello')"},
-        output_data={"output": "hello"},
+        output=AnalysisLogOutput(job_id=test_job.id, output="hello"),
         success=True,
     )
     db_session.add(log)
     await db_session.commit()
     await db_session.refresh(log)
+    await db_session.refresh(log, ["output"])
 
     assert isinstance(log.id, UUID)
     assert log.action_type == "code_execution"
     assert log.success is True
-    assert log.output_data is not None and log.output_data["output"] == "hello"
+    assert log.output is not None and log.output.output == "hello"
+    assert log.output.analysis_log_id == log.id
+    assert log.output.job_id == test_job.id
 
 
 @pytest.mark.asyncio
@@ -281,7 +282,6 @@ async def test_plot_creation(db_session: AsyncSession, test_job: Job):
         job_id=test_job.id,
         iteration=1,
         file_path="/jobs/test_job/plots/scatter_plot.png",
-        plot_type="scatter",
         title="Test Scatter Plot",
         description="A test plot",
     )
@@ -291,7 +291,6 @@ async def test_plot_creation(db_session: AsyncSession, test_job: Job):
 
     assert isinstance(plot.id, UUID)
     assert plot.title == "Test Scatter Plot"
-    assert plot.plot_type == "scatter"
 
 
 @pytest.mark.asyncio

@@ -5,13 +5,15 @@ from textwrap import dedent
 from nicegui import ui
 
 from openscientist.auth import require_auth
-from openscientist.webapp_components.ui_components import (
-    render_navigator,
-    render_project_resource_links,
-)
+from openscientist.webapp_components.components.common import render_project_resource_links
+from openscientist.webapp_components.components.navigation import render_navigator
 
 DOCS_PAGE_CONTENT_MARKDOWN = dedent(
     """
+    The full documentation (installation, deployment, air-gapped mode, REST API, architecture)
+    lives at [docs.openscientist.io](https://docs.openscientist.io). This page is a short
+    in-app guide.
+
     ## What is OpenScientist?
 
     OpenScientist is an autonomous AI scientist that analyzes scientific data to discover mechanistic
@@ -98,7 +100,7 @@ DOCS_PAGE_CONTENT_MARKDOWN = dedent(
 
 @ui.page("/docs")
 @require_auth
-def docs_page() -> None:
+async def docs_page() -> None:
     """Documentation page with user guide."""
     render_navigator(active_page="docs")
 

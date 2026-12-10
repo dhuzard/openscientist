@@ -1,10 +1,7 @@
-"""Generic agent base parameterised over the provider family.
+"""Generic agent base parameterised over the provider family it can drive.
 
-`AbstractAgent[P: Provider]` ties an agent runtime to the provider
-family it can drive: `ClaudeCodeAgent(AbstractAgent[ClaudeCompatible])`
-and `CodexAgent(AbstractAgent[CodexCompatible])` cannot be
-constructed with a mismatched provider, and mypy rejects the mismatch at
-check-time. Both concrete agents subclass this.
+The provider parameter is enforced by mypy at check-time, so an agent
+cannot be constructed with a mismatched provider.
 """
 
 from __future__ import annotations
@@ -15,6 +12,7 @@ import enum
 import inspect
 import logging
 import os
+import shutil
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,14 +40,14 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+#: The skills every job follows as its methodology.
+WORKFLOW_CATEGORY = "workflow"
+
 
 class AgentBackend(enum.Enum):
     """The coding-agent runtime (harness) that drives a job.
 
-    The single source of truth for backend identity. Each concrete
-    ``AbstractAgent`` owns one of these. The string values are stable and
-    match the historical labels persisted and derived elsewhere, so existing
-    data and any string comparisons keep working.
+    The string values are stable and persisted, so they must not change.
     """
 
     CLAUDE_CODE = "claude_code"
@@ -59,13 +57,12 @@ class AgentBackend(enum.Enum):
 
 @dataclass
 class TokenUsage:
-    """Normalized token usage across all iterations.
+    """The token buckets of one model call, as the wire reported them.
 
-    Categories are non-overlapping and additive: the six fields sum to the
-    total, so cost functions can rate each field without double-counting.
-    Backends whose SDK reports hierarchical counts (e.g. OpenAI folds
-    ``cached_input_tokens`` into ``input_tokens``) must subtract sub-categories
-    before populating this.
+    The fields are non-overlapping, so the cost function can rate each field
+    without double-counting. Hierarchical wire counts, where one field folds
+    a sub-count into another (e.g. OpenAI's ``cached_input_tokens`` inside
+    ``input_tokens``), must be subtracted before populating this.
     """
 
     input_tokens: int = 0
@@ -89,33 +86,13 @@ class TokenUsage:
     reasoning_tokens: int = 0
     """Internal reasoning tokens (o-series; Anthropic extended thinking)."""
 
-    def __add__(self, other: TokenUsage) -> TokenUsage:
-        return TokenUsage(
-            input_tokens=self.input_tokens + other.input_tokens,
-            output_tokens=self.output_tokens + other.output_tokens,
-            cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,
-            cache_write_1h_tokens=self.cache_write_1h_tokens + other.cache_write_1h_tokens,
-            cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,
-            reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
-        )
-
-    def __iadd__(self, other: TokenUsage) -> TokenUsage:
-        self.input_tokens += other.input_tokens
-        self.output_tokens += other.output_tokens
-        self.cache_write_tokens += other.cache_write_tokens
-        self.cache_write_1h_tokens += other.cache_write_1h_tokens
-        self.cache_read_tokens += other.cache_read_tokens
-        self.reasoning_tokens += other.reasoning_tokens
-        return self
-
 
 class TurnOutcome(enum.Enum):
     """Outcome of one agent turn, for the orchestrator to interpret.
 
-    The agent reports what happened, the loop owns the policy. ``TIMED_OUT`` is a
-    wall-clock cut (work before it is already persisted via tools), so the loop
-    may advance rather than fail. Cancellation propagates as an exception, never
-    a turn result.
+    ``TIMED_OUT`` is a wall-clock cut (work before it is already persisted via
+    tools), so the loop may advance rather than fail. Cancellation propagates
+    as an exception, never a turn result.
     """
 
     COMPLETED = "completed"
@@ -135,8 +112,7 @@ class IterationResult:
 
     @property
     def success(self) -> bool:
-        """True only for a normally completed turn. The discovery loop inspects
-        ``outcome`` directly to tell a timeout from a failure."""
+        """True only for a normally completed turn."""
         return self.outcome is TurnOutcome.COMPLETED
 
 
@@ -147,47 +123,62 @@ class AgentConfig:
     job_dir: Path
     data_file: Path | None = None
     system_prompt: str | None = None
+    chat: bool = False
     use_hypotheses: bool = False
     data_files: tuple[Path, ...] = ()
     mcp_servers: tuple[McpServerSpec, ...] = ()
-    # Optional per-run model override. Honored by the Claude path (e.g. the
-    # ANTHROPIC_CHAT_MODEL escape hatch for in-page chat). The codex path
-    # sources its model from the provider, so this is ignored there.
+    # Per-run model override, honored by the Claude path and ignored by codex,
+    # which sources its model from the provider.
     model_override: str | None = None
-    # Per-invocation env for the tools subprocess. Threaded here, not via global
-    # os.environ, so concurrent chats cannot leak one job's exec token.
+    # Per-invocation env for the tools subprocess, threaded here instead of
+    # global os.environ so concurrent chats cannot leak one job's exec token.
     tool_server_env: Mapping[str, str] = field(default_factory=dict)
+    # The skills of a run launched from a research plan, as ``<category>--<slug>``.
+    # None writes every enabled skill. Workflow skills are written either way.
+    skill_keys: frozenset[str] | None = None
+    # The agent plans research and runs none, so its workspace gets no
+    # discovery instructions and no skills.
+    planner: bool = False
+    # Discovery and report regeneration operate on a persisted job row.
+    verify_job_skills: bool = False
+
+
+def _resolve_bin(env_name: str, binary: str) -> str:
+    """The harness binary. The env override wins, then ``PATH``, then the
+    literal name so a missing binary still names itself in the failure."""
+    override = os.environ.get(env_name)
+    if override:
+        return override
+    return shutil.which(binary) or binary
 
 
 class AbstractAgent[P: Provider](abc.ABC):
     """Agent runtime parameterised over the provider family it accepts.
 
-    Backend-divergent behavior lives in the abstract members below: a subclass
-    that omits one is not instantiable (mypy flags it), and ``backend`` is
-    enforced in ``__init_subclass__``.
+    Backend-divergent behavior lives in the abstract members below, and
+    ``backend`` is enforced in ``__init_subclass__``.
     """
 
     #: The backend identity this agent implements. Concrete subclasses MUST set
-    #: it, and abc cannot enforce a plain ClassVar, so ``__init_subclass__`` does.
+    #: it, and ``__init_subclass__`` enforces it because abc cannot.
     backend: ClassVar[AgentBackend]
 
-    #: The tool this backend uses to create or overwrite a file (``"apply_patch"``
-    #: for codex, ``"Write"`` for Claude). Named verbatim in report prompts so the
-    #: model knows which tool to call. Enforced like ``backend``.
+    #: The tool this backend uses to create or overwrite a file. Named verbatim
+    #: in report prompts so the model knows which tool to call. Enforced like
+    #: ``backend``.
     file_write_tool: ClassVar[str]
 
-    #: Human-facing harness label for the UI (``"Claude Code"``, ``"Codex"``,
-    #: ``"Oh My Pi"``). Enforced like ``backend``.
+    #: Human-facing harness label for the UI. Enforced like ``backend``.
     display_name: ClassVar[str]
 
-    #: Job-relative directory this backend materialises skills into (e.g.
-    #: ``".claude/skills"``). None disables skill materialisation.
+    #: Job-relative directory this backend materialises skills into. None
+    #: disables skill materialisation.
     skills_subdir: ClassVar[str | None] = None
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        # Only concrete (instantiable) subclasses must declare these. An
-        # intermediate abstract subclass may legitimately leave them unset.
+        # Only concrete subclasses must declare these. An intermediate abstract
+        # subclass may legitimately leave them unset.
         if inspect.isabstract(cls):
             return
         if not isinstance(getattr(cls, "backend", None), AgentBackend):
@@ -209,7 +200,6 @@ class AbstractAgent[P: Provider](abc.ABC):
     def __init__(self, config: AgentConfig, provider: P) -> None:
         self._config = config
         self._provider = provider
-        self._token_usage = TokenUsage()
         self._model_profile: ModelProfile | None = None
 
     async def warm_model_profile(self) -> None:
@@ -233,10 +223,6 @@ class AbstractAgent[P: Provider](abc.ABC):
     def provider(self) -> P:
         return self._provider
 
-    @property
-    def total_tokens(self) -> TokenUsage:
-        return self._token_usage
-
     @abc.abstractmethod
     async def run_iteration(
         self, prompt: str, *, reset_session: bool = False
@@ -244,6 +230,19 @@ class AbstractAgent[P: Provider](abc.ABC):
 
     @abc.abstractmethod
     async def shutdown(self) -> None: ...
+
+    def timed_out_result(self) -> IterationResult:
+        """A turn cut at the wall-clock bound. The fields stay empty because the
+        work before the cut is already persisted via tools."""
+        return IterationResult(
+            outcome=TurnOutcome.TIMED_OUT, output="", tool_calls=0, transcript=[], error=""
+        )
+
+    def failed_result(self, error: Exception | str) -> IterationResult:
+        """A failed turn. ``error`` may be the exception or a prebuilt message."""
+        return IterationResult(
+            outcome=TurnOutcome.FAILED, output="", tool_calls=0, transcript=[], error=str(error)
+        )
 
     # ----- prompt vocabulary (single substitution path) -----
 
@@ -279,16 +278,14 @@ class AbstractAgent[P: Provider](abc.ABC):
         return render_chat_context(cls.prompt_fragments())
 
     @classmethod
-    @abc.abstractmethod
     def discovery_system_prompt(
         cls, *, use_hypotheses: bool = False, phenix_available: bool = False
     ) -> str:
-        """The system prompt this backend uses for a discovery run.
-
-        Claude returns the concise ``system_prompt`` (its rich doc is written
-        into ``.claude/``); codex returns the full ``job_doc`` (delivered via
-        ``AGENTS.md``).
-        """
+        """The system prompt this backend uses for a discovery run. The default is the
+        full ``job_doc``, which the harness delivers via its job file (``AGENTS.md``
+        for codex). Claude overrides it with the concise ``system_prompt``, because
+        its rich doc is written into ``.claude/`` separately."""
+        return cls.job_doc(use_hypotheses=use_hypotheses, phenix_available=phenix_available)
 
     # ----- per-job side effects (run where the agent instance lives) -----
 
@@ -296,41 +293,100 @@ class AbstractAgent[P: Provider](abc.ABC):
         """Materialise the per-job workspace (enabled skills in this backend's
         layout). Backends needing a job doc or MCP config override and call
         ``super()``."""
-        if self.skills_subdir is None:
+        if self.skills_subdir is None or self._config.planner:
             return
-        from openscientist.database.session import AsyncSessionLocal
+        from openscientist.database.models import Job
+        from openscientist.database.session import async_session_local
         from openscientist.prompts import get_enabled_skills
+        from openscientist.skill_provenance import (
+            ANCHOR,
+            EXPECTED,
+            materialize,
+            read_snapshot,
+            refresh_legacy_skills,
+        )
 
+        job_dir = self._config.job_dir
+        verification_required = self._config.verify_job_skills
         try:
-            async with AsyncSessionLocal(thread_safe=True) as session:
+            async with async_session_local() as session:
+                job = None
+                if self._config.verify_job_skills:
+                    from uuid import UUID
+
+                    job = await session.get(Job, UUID(job_dir.name), with_for_update=True)
+                    if job is None:
+                        raise ValueError(f"Missing job for skill materialization: {job_dir.name}")
+                info = (job.version_info or {}) if job is not None else {}
+                # Old jobs refreshed their skills best effort and have no historical snapshot.
+                verification_required = bool(info.get(EXPECTED) or info.get(ANCHOR))
+                if digest := info.get(ANCHOR):
+                    read_snapshot(job_dir, job_dir.name, digest, self.backend.value)
+                    return
                 skills = await get_enabled_skills(session)
-        except Exception as e:
-            logger.warning("Failed to load enabled skills: %s", e)
-            return
-        if not skills:
-            logger.info("No enabled skills to write")
-            return
-        skills_root = self._config.job_dir / self.skills_subdir
-        try:
-            for skill in skills:
-                self._write_skill(skills_root, skill)
-            logger.info("Wrote %d skill files to %s", len(skills), skills_root)
-        except Exception as e:
-            logger.warning("Failed to write skills to %s: %s", skills_root, e)
+                chosen = self._config.skill_keys
+                if chosen is not None:
+                    skills = [
+                        skill
+                        for skill in skills
+                        if skill.category == WORKFLOW_CATEGORY
+                        or f"{skill.category}--{skill.slug}" in chosen
+                    ]
+                if job is not None and info.get(EXPECTED):
+                    digest = materialize(
+                        job_dir, self.backend.value, skills, self._write_skill, chosen
+                    )
+                    job.version_info = {**info, ANCHOR: digest}
+                    await session.commit()
+                else:
+                    refresh_legacy_skills(job_dir, self.backend.value, skills, self._write_skill)
+        except Exception as exc:
+            if verification_required:
+                raise
+            logger.warning("Failed to prepare workspace skills: %s", exc)
 
     def _write_skill(self, skills_root: Path, skill: Skill) -> None:
-        """Write one skill as ``<skills_root>/<name>/SKILL.md`` (the Agent
-        Skills layout codex and omp discover). Claude overrides for its own."""
+        """Write one skill as ``<skills_root>/<name>/SKILL.md``, the Agent Skills layout
+        codex and omp discover. Claude overrides for its own."""
         from openscientist.prompts.common import apply_mcp_tool_prefix
 
         skill_dir = skills_root / f"{skill.category}--{skill.slug}"
         skill_dir.mkdir(parents=True, exist_ok=True)
         # Skill bodies name MCP tools bare like the rest of the prompts, so a
-        # backend that namespaces them needs the same rewrite the system and turn
-        # prompts get. Otherwise a skill teaches a name that will not resolve.
-        # No-op wherever the prefix is empty, which is Claude and codex.
+        # backend that namespaces them needs the same rewrite. No-op for backends
+        # with an empty prefix, which is Claude and codex.
         body = apply_mcp_tool_prefix(render_skill_md(skill), self.prompt_fragments())
         (skill_dir / "SKILL.md").write_text(body, encoding="utf-8")
+
+    def _job_dir(self) -> Path:
+        """The absolute job dir. A relative one such as ``jobs/<id>`` would be
+        resolved against the harness's own working dir and doubled."""
+        return self._config.job_dir.resolve()
+
+    def _run_home(self) -> Path:
+        """The home of this container run, from the launcher's env when the
+        launcher mounted a home outside the job directory, else the home
+        inside the job directory."""
+        # Imported at call time, since the job_container package reaches this
+        # module through its own imports and a top-level one would cycle.
+        from openscientist.job_container.run_home import RUN_HOME_ENV
+
+        override = os.environ.get(RUN_HOME_ENV)
+        if override:
+            return Path(override)
+        return self._job_dir() / str(self.RUN_HOME)
+
+    def _subprocess_env(
+        self, job_dir: Path, container_env: Mapping[str, str] | None = None
+    ) -> dict[str, str]:
+        """The full environment for a child process. Passing an env dict replaces the
+        inherited environment, so this must carry the whole parent env, then the
+        provider's container env when given, then the per-job overlay, which wins."""
+        env = dict(os.environ)
+        if container_env:
+            env.update(container_env)
+        env.update(self._job_env_overlay(job_dir))
+        return env
 
     def _job_env_overlay(self, job_dir: Path) -> dict[str, str]:
         """Per-job ``OPENSCIENTIST_*`` env for the tools subprocess. Each backend
@@ -355,24 +411,21 @@ class AbstractAgent[P: Provider](abc.ABC):
 
     @classmethod
     def chat_system_prompt(cls, base_system_prompt: str) -> str:
-        """The in-page-chat system prompt. Default folds ``chat_doc`` in, correct
-        for backends that read everything from the system prompt (e.g. codex).
-        Claude overrides to keep the base prompt and deliver guidance via
-        ``.claude/CLAUDE.md`` (written by ``write_chat_context``)."""
+        """The in-page chat system prompt, including the chat guidance."""
         return f"{base_system_prompt}\n\n{cls.chat_doc()}"
-
-    def write_chat_context(self) -> None:
-        """Materialise on-disk chat context. Default no-op (Claude writes
-        ``.claude/CLAUDE.md``)."""
-        return None
 
     @classmethod
     def chat_model_override(cls) -> str | None:
         """Per-run model override for in-page chat. Default: no override."""
         return None
 
+    #: The name of the harness home inside the job directory, or None. A
+    #: launcher run mounts a home of its own outside the job directory.
+    RUN_HOME: ClassVar[str | None] = None
+
     @classmethod
-    def provision_host_prelaunch(cls, settings: Settings, job_dir: Path) -> None:
-        """Host-side, pre-container setup, run in the web/orchestrator process
-        before the container launches (hence a classmethod). Default no-op."""
+    def provision_run_home(cls, settings: Settings, home: Path) -> None:
+        """Put what the harness needs at start, such as the operator's login, into
+        ``home``, the home of one container run. Runs in the web process before the
+        container launches, hence a classmethod. Default no-op."""
         return None
