@@ -275,6 +275,7 @@ class TestLoadRuntimeContextHypotheses:
         job = SimpleNamespace(
             id=job_id,
             research_question="Test research",
+            resume_iteration=None,
             max_iterations=5,
             use_hypotheses=use_hypotheses,
             investigation_mode="autonomous",
@@ -927,6 +928,7 @@ class TestEndToEndHypothesesFlow:
         job_dir.mkdir()
 
         fake_job = SimpleNamespace(
+            resume_iteration=None,
             id=job_id,
             research_question="Hypothesis research",
             max_iterations=5,
@@ -951,6 +953,7 @@ class TestEndToEndHypothesesFlow:
         job_dir.mkdir()
 
         fake_job = SimpleNamespace(
+            resume_iteration=None,
             id=job_id,
             research_question="No-hypothesis research",
             max_iterations=5,
