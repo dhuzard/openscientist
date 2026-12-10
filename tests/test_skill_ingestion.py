@@ -891,7 +891,6 @@ class TestBuiltinSkillsIngestion:
         stats = await ingester.sync_source(db_session, source)
 
         assert stats["errors"] == 0
-        assert stats["created"] == 10
 
         # Verify all expected slugs are present
         stmt = select(Skill).where(Skill.source_id == source.id)
@@ -901,6 +900,12 @@ class TestBuiltinSkillsIngestion:
         expected_slugs = {
             "data-science",
             "genomics",
+            "arrive-2-reporting",
+            "fair-data-stewardship",
+            "preclinical-experimental-design",
+            "preclinical-power-statistics",
+            "preclinical-preregistration",
+            "prepare-study-planning",
             "jgi-lakehouse",
             "kbase-query",
             "metabolomics",
@@ -910,12 +915,13 @@ class TestBuiltinSkillsIngestion:
             "result-interpretation",
             "stopping-criteria",
         }
+        assert stats["created"] == len(expected_slugs)
         assert set(skills.keys()) == expected_slugs
 
-        # Verify 6 domain + 4 workflow category split
+        # Check that every bundled skill is placed in the intended category.
         domain_skills = [s for s in skills.values() if s.category == "domain"]
         workflow_skills = [s for s in skills.values() if s.category == "workflow"]
-        assert len(domain_skills) == 6
+        assert len(domain_skills) == 12
         assert len(workflow_skills) == 4
 
         # Spot-check one skill's metadata
