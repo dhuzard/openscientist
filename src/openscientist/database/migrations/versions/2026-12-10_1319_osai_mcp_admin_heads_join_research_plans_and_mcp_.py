@@ -1,34 +1,14 @@
-"""
-Mako script used for generating migration files.
+"""Join the OSAI and MCP administration migration branches."""
 
-This is the default template that Alembic uses when creating new migration files.
-"""
-
-"""Join research plans and MCP administration migrations
-
-Revision ID: osai_mcp_admin_heads
-Revises: research_plans, mcp_server_checks
-Create Date: 2026-12-10 13:19:22.547046+00:00
-
-"""
-from typing import Sequence, Union
-
-from alembic import op
-import sqlalchemy as sa
-
-
-# revision identifiers, used by Alembic.
-revision: str = 'osai_mcp_admin_heads'
-down_revision: Union[str, None] = ('research_plans', 'mcp_server_checks')
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+revision = "osai_mcp_admin_heads"
+down_revision = ("research_plans", "mcp_server_checks")
+branch_labels = None
+depends_on = None
 
 
 def upgrade() -> None:
-    """Upgrade database schema."""
-    pass
+    """Join the branches without changing either schema."""
 
 
 def downgrade() -> None:
-    """Downgrade database schema."""
-    pass
+    """Separate the branches without changing either schema."""

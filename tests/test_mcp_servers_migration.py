@@ -30,9 +30,12 @@ def _migration(path: Path = _MIGRATION) -> ModuleType:
     return module
 
 
-def test_the_catalog_is_the_single_head_after_admins_grant_admins() -> None:
+def test_the_catalog_and_research_plans_share_a_single_head() -> None:
     scripts = ScriptDirectory.from_config(Config(str(_ROOT / "alembic.ini")))
-    assert scripts.get_heads() == ["mcp_server_checks"]
+    assert scripts.get_heads() == ["osai_mcp_admin_heads"]
+    merged = scripts.get_revision("osai_mcp_admin_heads")
+    assert merged is not None
+    assert merged.down_revision == ("research_plans", "mcp_server_checks")
     revision = scripts.get_revision("mcp_servers")
     assert revision is not None
     assert revision.down_revision == "admins_grant_admins"
