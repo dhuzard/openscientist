@@ -22,6 +22,36 @@ def _open_zip(job_dir) -> zipfile.ZipFile:
 
 
 class TestCreateArtifactsZipFile:
+    @pytest.mark.parametrize("public_reader", [False, True])
+    def test_crate_inventory_describes_only_exported_members(self, tmp_path, public_reader):
+        from urllib.parse import unquote
+
+        (tmp_path / "data").mkdir()
+        (tmp_path / "data" / "private.csv").write_text("private")
+        (tmp_path / "a #.csv").write_text("result")
+        (tmp_path / "ro-crate-metadata.json").write_text("untrusted")
+        archive = tmp_path / "download.zip"
+        create_artifacts_zip_file(tmp_path, archive, "j1", {"agent_harness": "omp"}, public_reader)
+        with zipfile.ZipFile(archive) as zf:
+            assert zf.namelist().count("ro-crate-metadata.json") == 1
+            graph = json.loads(zf.read("ro-crate-metadata.json"))["@graph"]
+            root = next(entity for entity in graph if entity["@id"] == "./")
+            parts = {unquote(part["@id"]) for part in root["hasPart"]}
+            assert parts == set(zf.namelist()) - {"ro-crate-metadata.json"}
+            assert ("data/private.csv" in parts) == (not public_reader)
+            assert "a%20%23.csv" in {entity["@id"] for entity in graph}
+            assert "provenance.json" in parts
+            assert {
+                unquote(entity["@id"]): int(entity["contentSize"])
+                for entity in graph
+                if entity["@type"] == "File"
+            } == {
+                member.filename: member.file_size
+                for member in zf.infolist()
+                if member.filename != "ro-crate-metadata.json"
+            }
+        assert artifact_file(tmp_path, "ro-crate-metadata.json", public_reader) is None
+
     def test_creates_valid_zip(self, tmp_path):
         (tmp_path / "report.md").write_text("# Report")
         (tmp_path / "config.json").write_text('{"job_id": "j1"}')
@@ -165,7 +195,7 @@ class TestCreateArtifactsZipFile:
 
     def test_empty_directory(self, tmp_path):
         with _open_zip(tmp_path) as zf:
-            assert zf.namelist() == []
+            assert zf.namelist() == ["ro-crate-metadata.json"]
 
     def test_unreadable_file_skipped(self, tmp_path):
         good = tmp_path / "good.txt"
@@ -201,6 +231,7 @@ class TestOversizedFileExclusion:
             names = zf.namelist()
             assert "data/small.csv" in names
             assert "data/huge_reference_data.jsonl" not in names
+            assert "huge_reference_data" not in zf.read("ro-crate-metadata.json").decode()
             assert EXCLUDED_FILES_MANIFEST in names
             manifest = zf.read(EXCLUDED_FILES_MANIFEST).decode()
             assert "data/huge_reference_data.jsonl" in manifest

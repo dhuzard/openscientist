@@ -10,7 +10,9 @@ import logging
 import time
 import zipfile
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from urllib.parse import quote
 
 from openscientist.job_files import JobFile, JobFileError, open_job_file, try_open_job_file
 
@@ -25,6 +27,7 @@ PERSISTED_REPORT_FILES = frozenset(
 # The job directory is agent-writable, so a file there under this name is never
 # shipped in its place.
 PROVENANCE_FILE = "provenance.json"
+CRATE_FILE = "ro-crate-metadata.json"
 
 # Where a job keeps the files it was launched with besides its data: the
 # reports of the jobs it builds on.
@@ -96,7 +99,7 @@ def _iter_artifact_files(
         ]
         for filename in filenames:
             file_path = root / filename
-            if root == job_dir and filename == PROVENANCE_FILE:
+            if root == job_dir and filename in (PROVENANCE_FILE, CRATE_FILE):
                 continue
             if _shown_file(file_path) and file_path.resolve() not in excluded_paths:
                 yield file_path, file_path.relative_to(job_dir)
@@ -121,7 +124,7 @@ def _artifact_allowed(parts: tuple[str, ...], public_reader: bool) -> bool:
     file is opened."""
     if not parts or any(part in ("", ".", "..", "/") or "\\" in part for part in parts):
         return False
-    if parts == (PROVENANCE_FILE,):
+    if parts in ((PROVENANCE_FILE,), (CRATE_FILE,)):
         return False
     if public_reader and _withheld_from_public(parts):
         return False
@@ -246,6 +249,45 @@ def _write_artifacts_zip(
     return written
 
 
+def _write_crate_inventory(zip_file: zipfile.ZipFile, job_id: str) -> None:
+    members = [
+        {
+            "@id": quote(info.filename, safe="/"),
+            "@type": "File",
+            "contentSize": str(info.file_size),
+        }
+        for info in zip_file.infolist()
+    ]
+    crate = {
+        "@context": "https://w3id.org/ro/crate/1.2/context",
+        "@graph": [
+            {
+                "@id": CRATE_FILE,
+                "@type": "CreativeWork",
+                "about": {"@id": "./"},
+                "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"},
+            },
+            {
+                "@id": "./",
+                "@type": "Dataset",
+                "name": f"OpenScientist job {job_id}",
+                "description": "Job artifacts included in this download.",
+                "datePublished": datetime.now(UTC).isoformat(),
+                "hasPart": [{"@id": member["@id"]} for member in members],
+                "license": {"@id": "#rights"},
+            },
+            {
+                "@id": "#rights",
+                "@type": "CreativeWork",
+                "name": "Licensing information",
+                "description": "This export makes no license declaration for the job artifacts.",
+            },
+            *members,
+        ],
+    }
+    zip_file.writestr(CRATE_FILE, json.dumps(crate, indent=2) + "\n")
+
+
 def create_artifacts_zip_file(
     job_dir: Path,
     archive_path: Path,
@@ -253,7 +295,7 @@ def create_artifacts_zip_file(
     version_info: dict[str, str] | None = None,
     public_reader: bool = False,
 ) -> int:
-    """Create an artifacts ZIP archive on disk and return number of files written.
+    """Create an artifacts ZIP and return the artifact count, excluding generated inventories.
 
     ``version_info`` is the environment the run recorded, written as
     ``provenance.json`` when the run recorded one."""
@@ -274,6 +316,7 @@ def create_artifacts_zip_file(
                 PROVENANCE_FILE, json.dumps(version_info, indent=2, sort_keys=True) + "\n"
             )
             written += 1
+        _write_crate_inventory(zip_file, job_id)
     logger.info(
         "Created artifacts ZIP file for job %s at %s (%d files)",
         job_id,
