@@ -303,6 +303,8 @@ async def send_chat_message(
     job = await session.get(Job, job_id)
     if job is None:
         raise ValueError(f"Job {job_id} not found")
+    if job.kind == JobKind.SKILL_DRAFT:
+        raise ValueError("A Skill Creator job has no chat")
     if job.kind == JobKind.PLAN:
         # A chat container of the plan job could rewrite the plan OSAI proposed.
         raise ValueError("A research plan job has no chat")

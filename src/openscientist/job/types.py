@@ -19,6 +19,7 @@ class JobStatus(StrEnum):
 
     PENDING = "pending"
     QUEUED = "queued"
+    PAUSED = "paused"
     RUNNING = "running"
     AWAITING_FEEDBACK = "awaiting_feedback"
     GENERATING_REPORT = "generating_report"
@@ -33,6 +34,7 @@ class JobKind(StrEnum):
     DISCOVERY = "discovery"
     #: The OSAI planner, whose result is a research plan and not a report.
     PLAN = "plan"
+    SKILL_DRAFT = "skill_draft"
 
 
 class FailedPhase(StrEnum):
@@ -47,7 +49,7 @@ AGENT_TIMEOUT_PREFIX = "Job timed out after"
 
 def completed_iterations(status: str, iteration: int) -> int:
     """A job running or awaiting feedback is mid-iteration, so one fewer is complete, floored at 0."""
-    if status in (JobStatus.RUNNING, JobStatus.AWAITING_FEEDBACK):
+    if status in (JobStatus.RUNNING, JobStatus.AWAITING_FEEDBACK, JobStatus.PAUSED):
         return iteration - 1 if iteration > 1 else 0
     return iteration
 
@@ -99,6 +101,9 @@ class JobInfo:
     parent_job_id: str | None = None
     #: The environment the run recorded (``jobs.version_info``): build, harness, container.
     version_info: dict[str, str] | None = None
+    current_iteration: int = 0
+    early_report_requested: bool = False
+    resume_iteration: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -109,7 +114,7 @@ class JobInfo:
     def report_regenerable(self) -> bool:
         """Whether the job's findings are complete, so its report can be written again.
         A plan job writes no report."""
-        if self.kind is JobKind.PLAN:
+        if self.kind is not JobKind.DISCOVERY:
             return False
         return self.status is JobStatus.COMPLETED or (
             self.status is JobStatus.FAILED and self.failed_phase == FailedPhase.REPORT
@@ -143,6 +148,9 @@ class JobInfo:
             ),
             failed_at=job.updated_at.isoformat() if job.status == JobStatus.FAILED else None,
             max_iterations=job.max_iterations,
+            current_iteration=getattr(job, "current_iteration", 0),
+            early_report_requested=bool(getattr(job, "early_report_requested", False)),
+            resume_iteration=getattr(job, "resume_iteration", None),
             iterations_completed=iterations_completed,
             findings_count=findings_count,
             error=job.error_message,

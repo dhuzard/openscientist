@@ -8,7 +8,6 @@ import json
 import logging
 import shutil
 import threading
-import time
 import weakref
 from collections.abc import Collection, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
@@ -39,6 +38,7 @@ from openscientist.exceptions import BudgetExceededError, IterationLimitError, P
 from openscientist.job.agent_error import take_agent_error
 from openscientist.job.repository import (
     any_queued_job_held,
+    apply_owner_control,
     backfill_job_end_time,
     cap_job_iterations,
     create_job_row,
@@ -126,6 +126,10 @@ def _load_progress_from_knowledge_state(
     return run_sync(_load_progress(job_id, status, default_iterations, default_findings))
 
 
+class _WorkerWake(threading.Event):
+    """Wake a worker for a control request or after its ordinary poll interval."""
+
+
 class JobManager:
     """Manages OpenScientist discovery jobs."""
 
@@ -134,6 +138,7 @@ class JobManager:
         {
             JobStatus.PENDING,
             JobStatus.QUEUED,
+            JobStatus.PAUSED,
             JobStatus.RUNNING,
             JobStatus.AWAITING_FEEDBACK,
             JobStatus.GENERATING_REPORT,
@@ -158,6 +163,7 @@ class JobManager:
 
         self._running_jobs: dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
+        self._worker_wake: dict[str, _WorkerWake] = {}
         # A pick that lost the database tries again on its own, since nothing
         # else may trigger one on an idle server.
         self._repick: threading.Timer | None = None
@@ -198,21 +204,27 @@ class JobManager:
                 job_id, JobStatus.QUEUED, allowed_from={JobStatus.PENDING}, notify=False, retry=True
             )
             return
-        if job_info.status not in lost_container:
+        if job_info.status in lost_container:
+            logger.warning(
+                "Cancelling job %s, whose container the restart lost (was %s)",
+                job_id,
+                job_info.status.value,
+            )
+            self._update_job_status(
+                job_id,
+                JobStatus.CANCELLED,
+                allowed_from=lost_container,
+                cancellation_reason="Server restarted while job was running",
+                notify=False,
+                retry=True,
+            )
+        elif job_info.status != JobStatus.PAUSED and not (
+            job_info.status == JobStatus.QUEUED
+            and (job_info.resume_iteration is not None or job_info.early_report_requested)
+        ):
             return
-        logger.warning(
-            "Cancelling job %s, whose container the restart lost (was %s)",
-            job_id,
-            job_info.status.value,
-        )
-        self._update_job_status(
-            job_id,
-            JobStatus.CANCELLED,
-            allowed_from=lost_container,
-            cancellation_reason="Server restarted while job was running",
-            notify=False,
-            retry=True,
-        )
+        # A pause or replacement run may have committed just before the old
+        # process died. Retire that container before any queued run starts.
         try:
             from openscientist.job_container.runner import JobContainerRunner
 
@@ -424,6 +436,31 @@ class JobManager:
             self._running_jobs[job_id] = thread
             thread.start()
 
+    async def pause_job(self, job_id: str, user_id: UUID) -> None:
+        await apply_owner_control(job_id, user_id, "pause")
+        await asyncio.to_thread(self._wake_worker, job_id)
+
+    async def resume_job(self, job_id: str, user_id: UUID) -> None:
+        await apply_owner_control(job_id, user_id, "resume")
+        await asyncio.to_thread(self._start_next_queued_job)
+
+    async def update_iteration_limit(
+        self, job_id: str, max_iterations: int, user_id: UUID
+    ) -> tuple[int, int]:
+        return await apply_owner_control(job_id, user_id, "reduce", max_iterations)
+
+    async def stop_and_generate_report(self, job_id: str, user_id: UUID) -> None:
+        await apply_owner_control(job_id, user_id, "report")
+        await asyncio.to_thread(self._wake_worker, job_id)
+        await asyncio.to_thread(self._start_next_queued_job)
+
+    def _wake_worker(self, job_id: str) -> None:
+        # The worker owns container cleanup. The scheduler excludes it until the
+        # old container and login are gone, even if a resume is already queued.
+        with self._lock:
+            if (wake := self._worker_wake.get(job_id)) is not None:
+                wake.set()
+
     async def regenerate_report(self, job_id: str) -> None:
         """Re-run only the report-generation phase for a job whose findings are
         complete, one that completed or failed writing its report.
@@ -483,22 +520,29 @@ class JobManager:
 
         job_dir = self.jobs_dir / job_id
         runner = JobContainerRunner()
-        report_only = run_mode == "report_only"
+        early_report = run_mode == "early_report"
+        report_only = early_report or run_mode == "report_only"
         failure_phase = FailedPhase.REPORT if report_only else None
         # A completed job keeps its report when regenerating it fails, so it
         # returns to completed and its owner is not told about the failure.
         keeps_report = False
-        if report_only:
+        if report_only and not early_report:
             before = self._load_job_info(job_id)
             keeps_report = before is not None and before.status is JobStatus.COMPLETED
         running_from = (
-            {JobStatus.COMPLETED, JobStatus.FAILED} if report_only else self.WAITING_STATUSES
+            {JobStatus.COMPLETED, JobStatus.FAILED}
+            if report_only and not early_report
+            else self.WAITING_STATUSES
         )
+        claimed_status = JobStatus.GENERATING_REPORT if report_only else JobStatus.RUNNING
         launched = False
+        wake = _WorkerWake()
+        with self._lock:
+            self._worker_wake[job_id] = wake
 
         try:
             if not self._update_job_status(
-                job_id, JobStatus.RUNNING, allowed_from=running_from, retry=True
+                job_id, claimed_status, allowed_from=running_from, retry=True
             ):
                 logger.info("Job %s stopped waiting to start, so it is not launched", job_id)
                 return
@@ -512,21 +556,28 @@ class JobManager:
                         "Job %s asked for %d iterations and runs the cap of %d", job_id, asked, cap
                     )
             take_agent_error(job_dir)  # an earlier run's, which this run must not report
-            runner.launch(job_id, job_dir, run_mode=run_mode)
+            if wake.is_set():
+                current = self._load_job_info(job_id)
+                if current is None or current.status != claimed_status:
+                    return
+            runner.launch(job_id, job_dir, run_mode="report_only" if early_report else run_mode)
             logger.info("Agent container launched for job %s (mode=%s)", job_id, run_mode)
 
             # Poll until the agent writes a terminal status or the container crashed without one.
             timeout_seconds = current_admin_settings_sync().agent_timeout_seconds
             timeout_hours = timeout_seconds / 3600
             elapsed = 0
-            last_status = JobStatus.RUNNING
+            last_status = claimed_status
             while elapsed < timeout_seconds:
-                time.sleep(poll_interval)
+                wake.wait(poll_interval)
+                wake.clear()
                 elapsed += poll_interval
                 try:
                     job_info = self._load_job_info(job_id)
                     if job_info is None:
                         logger.info("Job %s was deleted, so its worker ends", job_id)
+                        return
+                    if job_info.status in (JobStatus.PAUSED, JobStatus.QUEUED):
                         return
                     if job_info.status != last_status:
                         last_status = job_info.status
@@ -587,7 +638,7 @@ class JobManager:
             self._update_job_status(
                 job_id,
                 JobStatus.FAILED,
-                allowed_from=self.ACTIVE_STATUSES,
+                allowed_from=self.STARTED_STATUSES if launched else running_from,
                 error_message=str(e),
                 failed_phase=failure_phase,
                 notify=not keeps_report,
@@ -607,6 +658,7 @@ class JobManager:
                     retry=True,
                 )
             with self._lock:
+                self._worker_wake.pop(job_id, None)
                 self._running_jobs.pop(job_id, None)
             self._start_next_queued_job()
 
@@ -692,7 +744,8 @@ class JobManager:
                     logger.info("Job %s no longer held by a budget limit", job_id)
 
                 logger.info("Starting queued job %s", job_id)
-                thread = threading.Thread(target=self._run_job, args=(job_id,), daemon=True)
+                worker_args = (job_id, "early_report") if job.early_report_requested else (job_id,)
+                thread = threading.Thread(target=self._run_job, args=worker_args, daemon=True)
                 self._running_jobs[job_id] = thread
                 thread.start()
                 return True
@@ -832,7 +885,7 @@ class JobManager:
         for job_info in self._list_operational_jobs():
             job_id = job_info.job_id
 
-            if job_info.status == JobStatus.RUNNING:
+            if job_info.status in (JobStatus.RUNNING, JobStatus.PAUSED):
                 continue
 
             if keep_completed and job_info.status == JobStatus.COMPLETED:

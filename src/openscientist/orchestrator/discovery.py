@@ -34,9 +34,9 @@ from openscientist.knowledge_state import KnowledgeState
 from openscientist.orchestrator.iteration import (
     FeedbackWaitResult,
     _get_job_status,
+    advance_discovery_iteration,
     build_initial_prompt,
     build_iteration_prompt,
-    increment_ks_iteration,
     update_job_status,
     wait_for_feedback_or_timeout,
 )
@@ -222,13 +222,6 @@ async def _wait_for_coinvestigate_feedback(
     return wait_result
 
 
-async def _assert_job_not_cancelled(job_id: str) -> None:
-    """Raise if the job was cancelled by the user."""
-    status = await _get_job_status(job_id)
-    if status == "cancelled":
-        raise _DiscoveryCancelledError(f"Job {job_id} was cancelled")
-
-
 async def _assert_job_running(job_id: str) -> None:
     """Raise if the job is no longer running, so the container stops."""
     status = await _get_job_status(job_id)
@@ -250,98 +243,61 @@ async def _run_primary_discovery_loop(
     data_files = runtime["data_files"]
     investigation_mode = runtime["investigation_mode"]
 
-    ks = await KnowledgeState.load_from_database(job_id)
-    initial_prompt = build_initial_prompt(
-        runtime["research_question"],
-        max_iterations,
-        data_files,
-        ks,
-        description=runtime.get("description"),
-        tool_prefix=executor.prompt_fragments().mcp_tool_prefix,
-    )
-
-    logger.info("Iteration 1/%d: Starting session", max_iterations)
-    await _check_budget_before_iteration(job_id)
-    result = await executor.run_iteration(initial_prompt, reset_session=True)
-    await _check_turn_outcome(result, 1, job_id)
-
-    await _sync_version_metadata(job_id)
-    _append_iteration_artifacts(
-        provenance_dir=provenance_dir,
-        log_file=log_file,
-        iteration=1,
-        prompt=initial_prompt,
-        result=result,
-        overwrite_log=True,
-    )
-    if max_iterations > 1:
-        await increment_ks_iteration(job_id)
-    await _assert_job_not_cancelled(job_id)
-
-    pending_feedback_result = await _wait_for_coinvestigate_feedback(
-        job_dir,
-        investigation_mode,
-        current_iteration=1,
-        max_iterations=max_iterations,
-    )
-    if pending_feedback_result and pending_feedback_result["outcome"] == "cancelled":
-        raise _DiscoveryCancelledError(f"Job {job_id} was cancelled")
-    pending_feedback = (
-        pending_feedback_result["feedback_text"]
-        if pending_feedback_result and pending_feedback_result["outcome"] == "feedback"
-        else None
-    )
-    reset_interval = 5
-
-    for iteration in range(2, max_iterations + 1):
-        await _assert_job_not_cancelled(job_id)
-        await _check_budget_before_iteration(job_id)
+    first = runtime.get("resume_iteration") or 1
+    pending_feedback = None
+    for iteration in range(first, max_iterations + 1):
+        await _assert_job_running(job_id)
         ks = await KnowledgeState.load_from_database(job_id)
-        if pending_feedback is None:
-            pending_feedback = ks.get_feedback_for_iteration(iteration)
-
-        iteration_prompt = build_iteration_prompt(
-            iteration,
-            max_iterations,
-            ks,
-            pending_feedback,
-            description=runtime.get("description"),
-            tool_prefix=executor.prompt_fragments().mcp_tool_prefix,
-        )
-        pending_feedback = None
-        should_reset = iteration % reset_interval == 1
+        max_iterations = min(max_iterations, ks.data["config"]["max_iterations"])
+        if iteration > max_iterations:
+            break
+        if iteration == 1:
+            prompt = build_initial_prompt(
+                runtime["research_question"],
+                max_iterations,
+                data_files,
+                ks,
+                description=runtime.get("description"),
+                tool_prefix=executor.prompt_fragments().mcp_tool_prefix,
+            )
+        else:
+            prompt = build_iteration_prompt(
+                iteration,
+                max_iterations,
+                ks,
+                pending_feedback or ks.get_feedback_for_iteration(iteration),
+                description=runtime.get("description"),
+                tool_prefix=executor.prompt_fragments().mcp_tool_prefix,
+            )
+        reset_session = iteration == first or iteration % 5 == 1
         logger.info(
             "Iteration %d/%d (%s)",
             iteration,
             max_iterations,
-            "fresh session" if should_reset else "continuing",
+            "fresh session" if reset_session else "continuing",
         )
-
-        result = await executor.run_iteration(iteration_prompt, reset_session=should_reset)
+        await _check_budget_before_iteration(job_id)
+        result = await executor.run_iteration(prompt, reset_session=reset_session)
         await _check_turn_outcome(result, iteration, job_id)
+        if iteration == first:
+            await _sync_version_metadata(job_id)
         _append_iteration_artifacts(
             provenance_dir=provenance_dir,
             log_file=log_file,
             iteration=iteration,
-            prompt=iteration_prompt,
+            prompt=prompt,
             result=result,
+            overwrite_log=iteration == 1 and runtime.get("resume_iteration") is None,
         )
-        if iteration < max_iterations:
-            await increment_ks_iteration(job_id)
-        await _assert_job_not_cancelled(job_id)
-        pending_feedback_result = await _wait_for_coinvestigate_feedback(
-            job_dir,
-            investigation_mode,
-            current_iteration=iteration,
-            max_iterations=max_iterations,
+        await _assert_job_running(job_id)
+        if iteration == max_iterations or not await advance_discovery_iteration(job_id, iteration):
+            break
+        feedback = await _wait_for_coinvestigate_feedback(
+            job_dir, investigation_mode, current_iteration=iteration, max_iterations=max_iterations
         )
-        if pending_feedback_result and pending_feedback_result["outcome"] == "cancelled":
-            raise _DiscoveryCancelledError(f"Job {job_id} was cancelled")
-        pending_feedback = (
-            pending_feedback_result["feedback_text"]
-            if pending_feedback_result and pending_feedback_result["outcome"] == "feedback"
-            else None
-        )
+        if feedback and feedback["outcome"] == "cancelled":
+            raise _DiscoveryCancelledError(f"Job {job_id} stopped while awaiting feedback")
+        pending_feedback = feedback["feedback_text"] if feedback else None
 
     logger.info("Discovery loop completed")
 
@@ -379,6 +335,7 @@ async def _load_runtime_context(job_dir: Path) -> dict[str, Any]:
         "description": _job_context(getattr(job, "description", None), brief, job_dir),
         "brief": brief,
         "max_iterations": job.max_iterations,
+        "resume_iteration": job.resume_iteration,
         "use_hypotheses": bool(job.use_hypotheses),
         "investigation_mode": job.investigation_mode,
         "data_files": resolved_files,
@@ -411,7 +368,7 @@ async def _finalize_executor(executor: AbstractAgent[Provider]) -> None:
 
 
 async def _build_and_prepare_executor(
-    job_dir: Path, runtime: dict[str, Any]
+    job_dir: Path, runtime: dict[str, Any], *, report_only: bool = False
 ) -> AbstractAgent[Provider]:
     """Build the agent executor and run backend setup, marking the job running.
 
@@ -429,7 +386,9 @@ async def _build_and_prepare_executor(
         brief=runtime.get("brief"),
     )
     executor.apply_runtime_environment()
-    if not await update_job_status(job_dir, "running", allowed_from=("running",)):
+    status = "generating_report" if report_only else "running"
+    allowed = ("running", "generating_report") if report_only else ("running",)
+    if not await update_job_status(job_dir, status, allowed_from=allowed):
         raise _DiscoveryCancelledError(f"Job {job_dir.name} is no longer running")
     await executor.prepare_job_workspace(use_hypotheses=use_hypotheses)
     # Resolve the model's context window once per job, off the event loop (the
@@ -452,7 +411,7 @@ async def regenerate_report_async(job_dir: Path) -> dict[str, Any]:
     job_id = runtime["job_id"]
     logger.info("Regenerating report for job %s", job_id)
 
-    executor = await _build_and_prepare_executor(job_dir, runtime)
+    executor = await _build_and_prepare_executor(job_dir, runtime, report_only=True)
     try:
         report_outcome = await _run_report_generation_phase(
             executor=executor,
@@ -516,6 +475,10 @@ async def run_discovery_async(job_dir: Path) -> dict[str, Any]:
     """
     job_dir = Path(job_dir)
     runtime = await _load_runtime_context(job_dir)
+    if runtime.get("kind") is JobKind.SKILL_DRAFT:
+        from openscientist.skill_draft_job import run_skill_draft
+
+        return await run_skill_draft(job_dir)
     if runtime.get("kind") is JobKind.PLAN:
         # Imported here, since the planner is built from this module's parts.
         from openscientist.orchestrator.planning import run_planning_async

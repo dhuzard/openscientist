@@ -26,7 +26,7 @@ class Job(UUIDv7Mixin, Base):
     __tablename__ = "jobs"
 
     __table_args__ = (
-        CheckConstraint("kind IN ('discovery', 'plan')", name="ck_jobs_kind"),
+        CheckConstraint("kind IN ('discovery', 'plan', 'skill_draft')", name="ck_jobs_kind"),
         CheckConstraint(
             "brief IS NULL OR octet_length(brief::text) <= 262144", name="ck_jobs_brief_size"
         ),
@@ -113,6 +113,14 @@ class Job(UUIDv7Mixin, Base):
         nullable=False,
         server_default="0",
         comment="Current iteration number (0-based)",
+    )
+
+    resume_iteration: Mapped[int | None] = mapped_column(
+        "discovery_resume_iteration", Integer, nullable=True
+    )
+
+    early_report_requested: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false"
     )
 
     pdb_code: Mapped[str | None] = mapped_column(

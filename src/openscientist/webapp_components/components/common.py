@@ -105,6 +105,7 @@ STATUS_COLORS = {
     JobStatus.FAILED: "red",
     JobStatus.CANCELLED: "gray",
     JobStatus.AWAITING_FEEDBACK: "orange",
+    JobStatus.PAUSED: "orange",
 }
 
 

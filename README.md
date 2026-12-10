@@ -6,15 +6,24 @@ An autonomous AI scientist that generates and tests hypotheses from scientific d
 - **Documentation:** [docs.openscientist.io](https://docs.openscientist.io)
 - **Paper:** [Nature Medicine](https://www.nature.com/articles/s41591-026-04808-6)
 
+## Features in this fork
+
+- **Research plans** — Enable OSAI in admin settings, then use **New → Work with OSAI** to draft a plan, review it and launch its runs. Dependent runs receive earlier reports. [OSAI guide](docs/OSAI.md)
+- **MCP administration** — Register, edit and disable server entries and discover the tools a server advertises from the admin panel.
+- **Skill Creator** — Open **Skills → Create skill** to draft, validate, review and export a skill. The built-in catalog also includes six preclinical skills covering study planning, preregistration, statistics, experimental design, FAIR data stewardship and ARRIVE reporting. [Skill Creator guide](docs/SKILL_CREATOR.md)
+- **Active-job controls** — Owners can pause and resume discovery jobs, reduce their iteration limit, or finish early with a report. [Job controls](docs/JOB_RUN_CONTROLS.md)
+
 ## Quick start
 
 Requires Docker, [uv](https://docs.astral.sh/uv/) and credentials for a [model provider](https://docs.openscientist.io/getting-started/#model-providers).
 
 ```bash
-git clone https://github.com/openscientist-io/openscientist.git
+git clone https://github.com/dhuzard/openscientist.git
 cd openscientist
 uv run openscientist
 ```
+
+To test the candidate before it reaches `main`, add `--branch integration/full-instance` to the clone command.
 
 The first run starts a setup wizard, then builds and starts the stack at `http://localhost:8080`. See [Getting started](https://docs.openscientist.io/getting-started/) for details.
 

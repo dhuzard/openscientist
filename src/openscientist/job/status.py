@@ -51,7 +51,7 @@ def status_update_statement(
     values: dict[str, object] = {"status": _value(status)}
     if error_message:
         values["error_message"] = error_message
-    elif status == JobStatus.RUNNING:
+    elif status == JobStatus.RUNNING or takes_slot:
         values["error_message"] = None
     if status == JobStatus.FAILED:
         values["failed_phase"] = (

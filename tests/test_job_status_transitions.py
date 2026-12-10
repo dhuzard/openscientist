@@ -144,7 +144,7 @@ def runner() -> Iterator[MagicMock]:
     fake.get_exit_code.return_value = 1
     with (
         patch("openscientist.job_container.runner.JobContainerRunner", return_value=fake),
-        patch("openscientist.job_manager.time.sleep"),
+        patch("openscientist.job_manager._WorkerWake.wait"),
     ):
         yield fake
 
@@ -217,7 +217,7 @@ async def test_deleting_a_job_its_worker_polls_frees_the_slot_for_the_next(
     next_up = await make_job(JobStatus.QUEUED)
     with (
         patch("openscientist.job_container.runner.JobContainerRunner", return_value=runner),
-        patch("openscientist.job_manager.time.sleep", side_effect=poll_sleep),
+        patch("openscientist.job_manager._WorkerWake.wait", side_effect=poll_sleep),
         patch("openscientist.job_manager.get_container_manager"),
     ):
         await asyncio.to_thread(manager.start_job, str(deleted))

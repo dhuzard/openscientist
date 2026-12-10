@@ -80,7 +80,7 @@ def render_status_cell_slot() -> str:
 
                 <!-- Awaiting feedback: Orange badge -->
                 <q-badge
-                    v-else-if="props.row.status === 'awaiting_feedback'"
+                    v-else-if="(props.row.status === 'awaiting_feedback' || props.row.status === 'paused')"
                     color="orange"
                     class="px-1.5 py-0.5"
                 >
@@ -145,8 +145,7 @@ def render_question_slot() -> str:
     Quasar's table cells keep ``white-space: nowrap`` and a long question
     would otherwise push the table past the screen. The tooltip carries the
     full text, and clicking the question opens the job the way the Job ID
-    badge does, which the table hides on narrow screens. A research plan job
-    is marked as one.
+    badge does, which the table hides on narrow screens. Research plans and skill drafts carry a badge identifying their kind.
     """
     return r"""
         <q-td :props="props">
@@ -158,6 +157,12 @@ def render_question_slot() -> str:
                     v-if="props.row.kind === 'plan'"
                     color="indigo"
                     label="OSAI plan"
+                    class="q-mr-xs"
+                />
+                <q-badge
+                    v-else-if="props.row.kind === 'skill_draft'"
+                    color="purple"
+                    label="Skill draft"
                     class="q-mr-xs"
                 />
                 {{ props.row.question }}

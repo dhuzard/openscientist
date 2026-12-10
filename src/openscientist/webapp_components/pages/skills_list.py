@@ -163,6 +163,7 @@ async def skills_page() -> None:
 
     with ui.column().classes("w-full"):
         with ui.row().classes("w-full gap-4 mb-4 items-end flex-wrap"):
+            ui.button("Create skill", icon="add", on_click=lambda: ui.navigate.to("/skills/create"))
             search_input = render_table_search(
                 "Search skills by name, description or content", on_search=lambda text: search(text)
             )

@@ -274,6 +274,12 @@ async def _render_plan_job_tabs(context: _JobDetailContext) -> None:
 
 
 async def _render_job_tabs(context: _JobDetailContext) -> None:
+    if context.job_info.kind is JobKind.SKILL_DRAFT:
+        if context.is_owner and context.job_info.status is JobStatus.COMPLETED:
+            ui.link("Review in Skill Creator", f"/skills/create?draft_job={context.job_id}")
+        start_polling = await _render_timeline_tab(context)
+        start_polling()
+        return
     if context.job_info.kind is JobKind.PLAN:
         await _render_plan_job_tabs(context)
         return

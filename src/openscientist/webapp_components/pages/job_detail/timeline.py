@@ -27,6 +27,7 @@ from openscientist.webapp_components.pages.job_detail.common import (
     _PageSnapshot,
     _render_access_lost,
 )
+from openscientist.webapp_components.pages.job_detail.controls import render_run_controls
 from openscientist.webapp_components.pages.job_detail.feedback import _refresh_feedback_panel
 from openscientist.webapp_components.pages.job_detail.iterations import ITERATION_STYLES, _Timeline
 from openscientist.webapp_components.pages.job_detail.prompt import render_research_question
@@ -230,6 +231,7 @@ def _reload_required_statuses() -> list[JobStatus]:
 def _polling_statuses() -> list[JobStatus]:
     return [
         JobStatus.PENDING,
+        JobStatus.PAUSED,
         JobStatus.RUNNING,
         JobStatus.QUEUED,
         JobStatus.AWAITING_FEEDBACK,
@@ -310,7 +312,13 @@ async def _check_and_refresh(
     # Update context before calling .refresh() so refreshables read fresh data
     context.ks_data = latest_ks
     context.action_counts = action_counts
+    controls_changed = any(
+        getattr(context.job_info, field) != getattr(latest_job, field)
+        for field in ("status", "max_iterations", "current_iteration", "early_report_requested")
+    )
     context.job_info = latest_job
+    if controls_changed and (refresh_controls := context.state.get("refresh_controls")):
+        refresh_controls()
     context.spend = snapshot.job.spend
 
     stats_model = _stats_model(
@@ -339,6 +347,10 @@ async def _render_timeline_tab(context: _JobDetailContext) -> Callable[[], None]
         await _refresh_cost_visibility(context, render_job_stats)
 
     render_job_stats()
+    if context.is_owner:
+        controls = ui.refreshable(lambda: render_run_controls(context))
+        controls()
+        context.state["refresh_controls"] = controls.refresh
     _render_research_question_card(context)
     ui.label("Investigation Timeline").classes("text-h6 font-bold mb-2")
     timeline = _Timeline(context)

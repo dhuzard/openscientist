@@ -32,7 +32,7 @@ def _migration(path: Path = _MIGRATION) -> ModuleType:
 
 def test_the_catalog_and_research_plans_share_a_single_head() -> None:
     scripts = ScriptDirectory.from_config(Config(str(_ROOT / "alembic.ini")))
-    assert scripts.get_heads() == ["osai_mcp_admin_heads"]
+    assert scripts.get_heads() == ["active_job_controls"]
     merged = scripts.get_revision("osai_mcp_admin_heads")
     assert merged is not None
     assert merged.down_revision == ("research_plans", "mcp_server_checks")

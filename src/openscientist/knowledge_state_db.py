@@ -495,6 +495,8 @@ class JobPageSnapshot:
 
     status: str
     current_iteration: int
+    max_iterations: int
+    early_report_requested: bool
     agent_status: str | None
     action_counts: dict[int, dict[str, int]]
     hypotheses: tuple[int, datetime | None]
@@ -542,6 +544,8 @@ async def job_page_snapshot(
     return job, JobPageSnapshot(
         status=job.status,
         current_iteration=job.current_iteration,
+        max_iterations=job.max_iterations,
+        early_report_requested=job.early_report_requested,
         agent_status=job.agent_status,
         action_counts=await analysis_log_action_counts(session, job_uuid),
         hypotheses=(hypotheses[0], hypotheses[1]),

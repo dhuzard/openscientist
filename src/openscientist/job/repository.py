@@ -5,7 +5,7 @@ The job table's rows the web process reads and writes.
 from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy import func, select, text, update
@@ -59,9 +59,9 @@ async def create_job_row(
     ``research_plans`` row is inserted with the job, so that no plan job
     exists without one.
     """
-    if owner_id is None and (kind is JobKind.PLAN or parent_job_id is not None):
+    if owner_id is None and (kind is not JobKind.DISCOVERY or parent_job_id is not None):
         # The admin login an ownerless job is written with passes no ownership check.
-        raise ValueError("A plan job and a job under a plan need an owner")
+        raise ValueError("Plan jobs, skill drafts and jobs under a plan need an owner")
     if (plan_catalog is not None) != (kind is JobKind.PLAN):
         raise ValueError("A plan job, and only a plan job, is created with its catalog")
     async with _job_session(owner_id) as session:
@@ -139,7 +139,7 @@ async def set_job_status(
         error_message=error_message,
         failed_phase=failed_phase,
         cancellation_reason=cancellation_reason,
-        takes_slot=status == JobStatus.RUNNING,
+        takes_slot=status in (JobStatus.RUNNING, JobStatus.GENERATING_REPORT),
         stamps_end=status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED),
     ).returning(JobModel)
 
@@ -274,7 +274,7 @@ async def cap_job_iterations(job_id: str, cap: int) -> int | None:
 
     Returns the count the job asked for when it was lowered, else None."""
     async with _job_session(None) as session:
-        job = await session.get(JobModel, UUID(job_id))
+        job = await session.get(JobModel, UUID(job_id), with_for_update=True)
         if job is None or job.max_iterations <= cap:
             return None
         asked = job.max_iterations
@@ -311,3 +311,66 @@ async def any_queued_job_held() -> bool:
     )
     async with _job_session(None) as session:
         return (await session.scalar(stmt)) is not None
+
+
+async def apply_owner_control(
+    job_id: str,
+    user_id: UUID,
+    action: Literal["pause", "resume", "report", "reduce"],
+    limit: int | None = None,
+) -> tuple[int, int]:
+    """Serialize controls with the worker's status writes. The web role cannot
+    update a job's iteration cap or restart mode, even with an edit share."""
+    if user_id is None:
+        raise ValueError("A discovery control requires a signed-in owner.")
+    if action in ("resume", "report"):
+        async with _job_session(user_id) as session:
+            if not await session.scalar(text("SELECT user_can_start_jobs(:id)"), {"id": user_id}):
+                raise ValueError("Your account is pending administrator approval.")
+    async with thread_safe_admin_session() as session:
+        job = await session.scalar(
+            select(JobModel)
+            .where(
+                JobModel.id == UUID(job_id),
+                JobModel.owner_id == user_id,
+                JobModel.kind == JobKind.DISCOVERY,
+            )
+            .with_for_update()
+        )
+        if job is None:
+            raise ValueError("Only the owner can control a discovery job.")
+        working = (JobStatus.RUNNING, JobStatus.AWAITING_FEEDBACK)
+        current = max(1, job.current_iteration)
+        if job.early_report_requested:
+            raise ValueError("An early report has already been requested.")
+        if action == "reduce":
+            if job.status not in (*working, JobStatus.PAUSED, JobStatus.PENDING, JobStatus.QUEUED):
+                raise ValueError("Only an active discovery can change its iteration limit.")
+            if limit is None or not current <= limit < job.max_iterations:
+                raise ValueError(
+                    f"The new limit must be at least {current} and below {job.max_iterations}."
+                )
+            job.max_iterations = limit
+            if job.status == JobStatus.AWAITING_FEEDBACK and limit == current:
+                job.status = JobStatus.RUNNING
+        else:
+            allowed = {
+                "pause": working,
+                "resume": (JobStatus.PAUSED,),
+                "report": (*working, JobStatus.PAUSED),
+            }
+            if job.status not in allowed[action]:
+                raise ValueError(f"Cannot {action} a job with status {job.status}.")
+            job.agent_status = None
+            job.agent_status_updated_at = None
+            if job.status != JobStatus.PAUSED:
+                job.ended_at = func.now()
+            if action == "pause":
+                job.resume_iteration = current
+                job.status = JobStatus.PAUSED
+            else:
+                job.early_report_requested = action == "report"
+                job.status = JobStatus.QUEUED
+                job.queue_reason = None
+        await session.commit()
+        return current, job.max_iterations

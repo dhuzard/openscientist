@@ -49,6 +49,7 @@ class TestJobStatus:
         expected = {
             "pending",
             "queued",
+            "paused",
             "running",
             "awaiting_feedback",
             "generating_report",
@@ -70,7 +71,7 @@ class TestCompletedIterations:
     @pytest.mark.parametrize("status", [s.value for s in JobStatus])
     @pytest.mark.parametrize("iteration", [0, 1, 2, 3])
     def test_counts_only_finished_iterations(self, status, iteration):
-        if status in ("running", "awaiting_feedback"):
+        if status in ("running", "paused", "awaiting_feedback"):
             expected = max(iteration - 1, 0)
         else:
             expected = iteration
@@ -400,7 +401,7 @@ class TestContainerStatusNotifications:
         notify = AsyncMock(return_value=True)
         with (
             patch("openscientist.job_container.runner.JobContainerRunner", return_value=runner),
-            patch("openscientist.job_manager.time.sleep"),
+            patch("openscientist.job_manager._WorkerWake.wait"),
             patch.object(manager, "_load_job_info", side_effect=polls),
             patch.object(manager, "_start_next_queued_job"),
             patch(

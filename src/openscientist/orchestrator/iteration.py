@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Literal, TypedDict
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from openscientist.database.models.job import Job as JobModel
 from openscientist.database.retry import CONTAINER_DB_RETRY_SECONDS, retry_async
@@ -548,3 +548,21 @@ async def wait_for_feedback_or_timeout(
                 return {"outcome": "feedback", "feedback_text": str(latest["text"])}
 
         await asyncio.sleep(2)
+
+
+async def advance_discovery_iteration(job_id: str, finished: int) -> bool:
+    """Reserve the next turn atomically with an owner's pause or lower limit."""
+    async with async_session_local() as session:
+        result = await session.execute(
+            update(JobModel)
+            .where(
+                JobModel.id == UUID(job_id),
+                JobModel.status == "running",
+                JobModel.max_iterations > finished,
+            )
+            .values(current_iteration=finished + 1)
+            .returning(JobModel.id)
+        )
+        advanced = result.scalar_one_or_none() is not None
+        await session.commit()
+        return advanced

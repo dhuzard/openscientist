@@ -20,8 +20,18 @@ import pytest_asyncio
 from sqlalchemy import Text, cast, delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from openscientist.admin.mcp_servers import McpServerRegistration, register_mcp_server
 from openscientist.artifact_packager import PUBLIC_WITHHELD_DIRS
-from openscientist.database.models import Job, JobShare, ResearchPlan, User
+from openscientist.database.models import (
+    Job,
+    JobShare,
+    McpServer,
+    ResearchPlan,
+    Skill,
+    SkillSource,
+    User,
+)
+from openscientist.database.session import get_admin_session
 from openscientist.job.repository import create_job_row
 from openscientist.job.types import JobKind, JobStatus
 from openscientist.job_manager import JobManager
@@ -46,6 +56,8 @@ from openscientist.osai.plan import (
 )
 from openscientist.osai.store import load_plan, record_proposed_plan
 from openscientist.osai.tools import SELECTABLE_TOOLS
+from openscientist.skill_authoring import validate_skill_markdown
+from openscientist.skill_ingestion import LocalSkillIngester
 from tests.admin_row import reset_admin_settings_row, set_admin_settings_row
 from tests.osai.plans import plan, run
 
@@ -917,3 +929,47 @@ async def test_a_new_run_key_is_free_of_the_plans_runs_and_jobs(world: World) ->
     proposal = plan(run("lit-a"))
     jobs = launch.PlanJobs(runs={})
     assert free_run_key("Lit A", proposal, jobs) == "lit-a-2"
+
+
+async def test_catalog_skill_survives_an_osai_launch_and_owner_control(
+    world: World, tmp_path: Path
+) -> None:
+    """An approved skill can be synced and selected without attaching an inactive MCP server."""
+    slug = "fork-review-skill"
+    template = Path(__file__).parents[2] / "skills/domain/arrive-2-reporting/SKILL.md"
+    draft = template.read_text().replace("arrive-2-reporting", slug)
+    assert not [item for item in validate_skill_markdown(draft) if item.severity == "error"]
+    source_dir = tmp_path / "accepted-skills"
+    source_dir.mkdir()
+    (source_dir / "SKILL.md").write_text(draft)
+
+    source_id = uuid4()
+    registration = McpServerRegistration(
+        slug="catalog-only", display_name="Catalog only", url="https://example.org/mcp"
+    )
+    try:
+        async with get_admin_session() as session:
+            source = SkillSource(id=source_id, name=slug, source_type="local", path=str(source_dir))
+            session.add(source)
+            await session.flush()
+            assert (await LocalSkillIngester().sync_source(session, source))["created"] == 1
+            added, reason = await register_mcp_server(session, registration, world.owner)
+            assert added, reason
+
+        key = f"domain--{slug}"
+        plan_id = await _planned(world, plan(run("review", skills=[key])))
+        stored = await load_plan(plan_id, world.owner)
+        assert stored is not None
+        assert key in {entry.key for entry in stored.catalog.skills}
+        assert registration.slug not in {entry.key for entry in stored.catalog.mcp_servers}
+        await _save(world, plan_id)
+        child = await launch_run(world.manager, plan_id, world.owner, "review")
+        await world.manager.update_iteration_limit(child.job_id, 2, world.owner)
+        [row] = await _children(world, plan_id)
+        assert row.max_iterations == 2
+        assert RunBrief.model_validate(row.brief).skills == [key]
+    finally:
+        async with world.engine.begin() as conn:
+            await conn.execute(delete(McpServer).where(McpServer.slug == registration.slug))
+            await conn.execute(delete(Skill).where(Skill.source_id == source_id))
+            await conn.execute(delete(SkillSource).where(SkillSource.id == source_id))

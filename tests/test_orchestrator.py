@@ -317,7 +317,7 @@ class TestDiscoveryCancellationAndFailure:
                 "openscientist.orchestrator.discovery.KnowledgeState.load_from_database",
                 return_value=ks,
             ),
-            patch("openscientist.orchestrator.discovery.increment_ks_iteration"),
+            patch("openscientist.orchestrator.discovery.advance_discovery_iteration"),
             patch(
                 "openscientist.orchestrator.discovery._get_job_status",
                 new_callable=AsyncMock,
@@ -401,7 +401,7 @@ class TestDiscoveryCancellationAndFailure:
                 "openscientist.orchestrator.discovery.KnowledgeState.load_from_database",
                 return_value=ks,
             ),
-            patch("openscientist.orchestrator.discovery.increment_ks_iteration"),
+            patch("openscientist.orchestrator.discovery.advance_discovery_iteration"),
             patch(
                 "openscientist.orchestrator.discovery._get_job_status",
                 new_callable=AsyncMock,
@@ -625,7 +625,9 @@ class TestDiscoveryCompletion:
                 "openscientist.orchestrator.discovery.KnowledgeState.load_from_database",
                 return_value=ks,
             ),
-            patch("openscientist.orchestrator.discovery.increment_ks_iteration") as mock_increment,
+            patch(
+                "openscientist.orchestrator.discovery.advance_discovery_iteration"
+            ) as mock_increment,
             patch(
                 "openscientist.orchestrator.discovery._get_job_status",
                 new_callable=AsyncMock,

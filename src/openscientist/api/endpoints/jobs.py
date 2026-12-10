@@ -3,6 +3,8 @@
 import asyncio
 import logging
 import tempfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TypedDict
@@ -34,7 +36,7 @@ from openscientist.database.models import Administrator, Job, User
 from openscientist.database.rls import set_current_user
 from openscientist.database.session import get_session
 from openscientist.file_loader import FileTooBigError, validate_uploaded_file
-from openscientist.job.types import JobStatus
+from openscientist.job.types import JobKind, JobStatus
 from openscientist.job_manager import JobManager
 from openscientist.report.download import report_download_response
 from openscientist.share_service import set_job_public, viewer_has_direct_access
@@ -129,7 +131,7 @@ class JobResponse(BaseModel):
     is_public: bool = Field(False, description="Whether any signed-in user can read this job")
     kind: str = Field(
         "discovery",
-        description="discovery for a discovery job, plan for a job in which OSAI drafts a research plan",
+        description="Job kind: discovery, plan for OSAI planning, or skill_draft for Skill Creator.",
     )
     parent_job_id: str | None = Field(
         None,
@@ -158,6 +160,15 @@ class JobStatusResponse(BaseModel):
     stop_note: str | None = Field(
         None, description="Why a completed job stopped early at a budget limit, if it did"
     )
+
+
+class IterationLimitUpdate(BaseModel):
+    max_iterations: int = Field(ge=1, strict=True)
+
+
+class IterationLimitResponse(BaseModel):
+    current_iteration: int
+    max_iterations: int
 
 
 class JobDetailResponse(JobResponse):
@@ -677,6 +688,72 @@ async def cancel_job(
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
     logger.info("Cancelled job %s for user %s", job.id, user.email)
+
+
+@asynccontextmanager
+async def _discovery_control(
+    job_id: str, user: User, session: AsyncSession, *, starts_work: bool = False
+) -> AsyncIterator[str]:
+    job = await get_job_by_id(job_id, user, session)
+    if job is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Job not found or access denied")
+    if job.owner_id != user.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the job owner can control its run")
+    if job.kind != JobKind.DISCOVERY:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Run controls require a discovery job")
+    if starts_work and not await session.scalar(
+        text("SELECT user_can_start_jobs(:id)"), {"id": user.id}
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Your account cannot start jobs")
+    try:
+        yield str(job.id)
+    except ValueError as exc:
+        reason = str(exc)
+        if not await _viewer_costs_visible(session, user):
+            reason = hide_cost_amounts(reason) or reason
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, reason) from exc
+
+
+@router.post("/{job_id}/pause", status_code=status.HTTP_204_NO_CONTENT)
+async def pause_job(
+    job_id: str, user: User = CURRENT_USER_DEP, session: AsyncSession = SESSION_DEP
+) -> None:
+    """Pause discovery and preserve its saved evidence."""
+    async with _discovery_control(job_id, user, session) as owned_job_id:
+        await _get_job_manager().pause_job(owned_job_id, user.id)
+
+
+@router.post("/{job_id}/resume", status_code=status.HTTP_204_NO_CONTENT)
+async def resume_job(
+    job_id: str, user: User = CURRENT_USER_DEP, session: AsyncSession = SESSION_DEP
+) -> None:
+    """Queue a paused discovery job to continue from its unfinished iteration."""
+    async with _discovery_control(job_id, user, session, starts_work=True) as owned_job_id:
+        await _get_job_manager().resume_job(owned_job_id, user.id)
+
+
+@router.patch("/{job_id}/iterations", response_model=IterationLimitResponse)
+async def update_iteration_limit(
+    job_id: str,
+    update: IterationLimitUpdate,
+    user: User = CURRENT_USER_DEP,
+    session: AsyncSession = SESSION_DEP,
+) -> IterationLimitResponse:
+    """Reduce the iteration limit of an unfinished discovery job."""
+    async with _discovery_control(job_id, user, session) as owned_job_id:
+        current, limit = await _get_job_manager().update_iteration_limit(
+            owned_job_id, update.max_iterations, user.id
+        )
+    return IterationLimitResponse(current_iteration=current, max_iterations=limit)
+
+
+@router.post("/{job_id}/stop-and-report", status_code=status.HTTP_204_NO_CONTENT)
+async def stop_and_generate_report(
+    job_id: str, user: User = CURRENT_USER_DEP, session: AsyncSession = SESSION_DEP
+) -> None:
+    """End discovery and request a report from the saved evidence."""
+    async with _discovery_control(job_id, user, session, starts_work=True) as owned_job_id:
+        await _get_job_manager().stop_and_generate_report(owned_job_id, user.id)
 
 
 @router.put("/{job_id}/visibility", response_model=JobDetailResponse)

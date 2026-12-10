@@ -616,7 +616,7 @@ async def test_a_crashed_container_hands_its_error_to_the_job(
     # A failed job starts the next queued one, which would be another test's.
     with (
         patch("openscientist.job_container.runner.JobContainerRunner", return_value=runner),
-        patch("openscientist.job_manager.time.sleep"),
+        patch("openscientist.job_manager._WorkerWake.wait"),
         patch.object(manager, "_start_next_queued_job"),
     ):
         await asyncio.to_thread(manager._run_job_in_container, job)
@@ -641,7 +641,7 @@ async def test_a_poll_error_other_than_an_outage_fails_the_job(
                 "openscientist.job_container.runner.JobContainerRunner", return_value=MagicMock()
             ),
             patch.object(manager, "_load_job_info", side_effect=ValueError("poll blew up")),
-            patch("openscientist.job_manager.time.sleep"),
+            patch("openscientist.job_manager._WorkerWake.wait"),
             patch.object(manager, "_start_next_queued_job"),
         ):
             await asyncio.to_thread(manager._run_job_in_container, job)
