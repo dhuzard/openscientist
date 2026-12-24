@@ -160,6 +160,11 @@ class PlanEditor:
             if isinstance(field, (ui.input, ui.textarea, ui.select, ui.number)):
                 field.error = error.problems[0]
             field.run_method("focus")
+            # Quasar can focus the input before the expanded form has a layout.
+            ui.run_javascript(
+                f"requestAnimationFrame(() => getHtmlElement({field.id})"
+                "?.scrollIntoView({block: 'center'}))"
+            )
 
     @ui.refreshable_method
     def render_problems(self) -> None:

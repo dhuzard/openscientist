@@ -605,6 +605,10 @@ async def test_an_invalid_nested_field_is_revealed_on_save(
     await _click_and_wait(client, _buttons(client, "Save plan")[0], monkeypatch)
     assert _shown(field) and expansions[1].value
     assert any(
+        kind == "run_javascript" and "scrollIntoView" in data["code"]
+        for _, kind, data in client.outbox.messages
+    )
+    assert any(
         kind == "run_javascript"
         and f"runMethod({field.id}," in data["code"]
         and "focus" in data["code"]
