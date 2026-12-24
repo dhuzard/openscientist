@@ -59,7 +59,7 @@ async def test_attempts_link_to_their_own_log_and_keep_the_draft(
             for link in browser.find(ui.link).elements
             if "Research Log" in str(link.text) and link.props.get("target") == "_blank"
         }
-        assert links == {f"/job/{page.run_job.id}", f"/job/{retry.id}"}
+        assert links == {f"/job/{page.run_job.id}?tab=log", f"/job/{retry.id}?tab=log"}
         browser.find("Close details").click()
         assert limit.value == 4
         browser.find("Save plan").click()

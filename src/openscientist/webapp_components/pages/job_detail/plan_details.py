@@ -79,7 +79,9 @@ def _render_snapshot(editor: PlanEditor, jobs: PlanJobs) -> None:
                 status = JobStatus(job.status)
                 ui.badge(status.value.replace("_", " "), color=STATUS_COLORS.get(status, "gray"))
                 ui.label(f"Created {job.created_at.isoformat(timespec='seconds')}")
-            ui.link(f"Research Log · {job.id}", f"/job/{job.id}", new_tab=True).classes("break-all")
+            ui.link(f"Research Log · {job.id}", f"/job/{job.id}?tab=log", new_tab=True).classes(
+                "break-all"
+            )
 
 
 def render_plan_details(editor: PlanEditor) -> None:
