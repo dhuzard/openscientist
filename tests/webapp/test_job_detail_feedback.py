@@ -108,6 +108,21 @@ async def test_progress_opens_on_the_decision_and_returns_to_it_after_reload(
         await browser.should_not_see("2 iterations complete")
 
 
+async def test_a_direct_log_link_opens_the_timeline_with_progress_one_click_away(
+    database: Forwarder, feedback_job: dict[str, str]
+) -> None:
+    async def page() -> None:
+        await job_detail_page(feedback_job["job_id"], tab="log")
+
+    async with user_simulation(root=page) as browser:
+        browser.http_client.cookies.set("session_token", feedback_job["token"])
+        await browser.open("/")
+        await browser.should_see("Investigation Timeline")
+        await browser.should_not_see("Submit & Continue")
+        browser.find("Progress").click()
+        await browser.should_see("Submit & Continue")
+
+
 async def test_reconnecting_at_a_later_pause_reloads_the_feedback_form(
     database: Forwarder,
     feedback_job: dict[str, str],

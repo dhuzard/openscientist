@@ -252,12 +252,18 @@ def _tab_pane(tabs: ui.tabs, tab: ui.tab) -> ui.element:
     )
 
 
-async def _render_job_tabs(context: _JobDetailContext) -> None:
+async def _render_job_tabs(context: _JobDetailContext, *, open_log: bool) -> None:
     # Computed once at render: the page reloads on every status that unlocks a
     # tab, so a tab never has to be re-enabled by the pollers.
     report_tooltip = _report_tab_tooltip(context.job_info.status)
     chat_tooltip = _chat_tab_tooltip(context.job_info.status)
-    with ui.tabs().classes("w-full") as tabs:
+    ui.add_css("""
+        @media (max-width: 600px) {
+            .os-job-tabs .q-tab { min-width: 0; padding-inline: 5px; }
+            .os-job-tabs .q-tab__label { font-size: 12px; }
+        }
+    """)
+    with ui.tabs().classes("w-full os-job-tabs") as tabs:
         progress_tab = ui.tab("Progress")
         timeline_tab = ui.tab("Research Log")
         report_tab = ui.tab("Report")
@@ -271,7 +277,7 @@ async def _render_job_tabs(context: _JobDetailContext) -> None:
             with chat_tab:
                 ui.tooltip(chat_tooltip)
 
-    tabs.set_value(progress_tab)
+    tabs.set_value(timeline_tab if open_log else progress_tab)
 
     progress_pane = _tab_pane(tabs, progress_tab)
     with _tab_pane(tabs, timeline_tab):
@@ -285,7 +291,7 @@ async def _render_job_tabs(context: _JobDetailContext) -> None:
 
 @ui.page("/job/{job_id}")
 @require_auth
-async def job_detail_page(job_id: str) -> None:
+async def job_detail_page(job_id: str, tab: str = "progress") -> None:
     """Job detail page with progressive disclosure UI."""
     context = await _build_job_detail_context(job_id)
     if context is None:
@@ -302,4 +308,4 @@ async def job_detail_page(job_id: str) -> None:
 
     render_notices()
     context.state["refresh_notices"] = render_notices.refresh
-    await _render_job_tabs(context)
+    await _render_job_tabs(context, open_log=tab == "log")

@@ -1,6 +1,7 @@
 """Research Log tab: stats badges, timeline content and polling."""
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -415,7 +416,7 @@ async def _check_and_refresh(
 
 
 async def _render_timeline_tab(
-    context: _JobDetailContext, progress_pane: ui.element
+    context: _JobDetailContext, progress_pane: ui.element | None = None
 ) -> Callable[[], None]:
     ui.add_head_html(ITERATION_STYLES)
     ui.add_head_html(ACTION_STYLES)
@@ -428,9 +429,10 @@ async def _render_timeline_tab(
     def render_progress() -> None:
         _render_progress(context)
 
-    with progress_pane:
+    with progress_pane if progress_pane is not None else nullcontext():
         _render_research_question_card(context)
-        render_progress()
+        if progress_pane is not None:
+            render_progress()
         start_queue_polling = await render_queue_panel(context)
         _render_feedback_panel(
             latest_job=context.job_info,
@@ -450,7 +452,11 @@ async def _render_timeline_tab(
     async def check_and_refresh() -> None:
         before = context.state["snapshot"], context.state["stats_model"], context.show_costs
         await _check_and_refresh(context, render_job_stats, timeline, stats_timer_holder)
-        if before != (context.state["snapshot"], context.state["stats_model"], context.show_costs):
+        if progress_pane is not None and before != (
+            context.state["snapshot"],
+            context.state["stats_model"],
+            context.show_costs,
+        ):
             render_progress.refresh()
 
     def start_polling() -> None:
