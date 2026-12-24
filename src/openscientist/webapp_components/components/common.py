@@ -247,6 +247,14 @@ class SettingsButton(ui.button):
         self.props["icon-right"] = "expand_less" if expanded else "expand_more"
 
 
+def feedback_pause_summary(max_iterations: float | None) -> str | None:
+    if max_iterations == 1:
+        return "No feedback pause"
+    if max_iterations is not None and max_iterations > 1 and float(max_iterations).is_integer():
+        return "May pause between iterations for feedback"
+    return None
+
+
 def render_field_row() -> ui.row:
     """The row holding outlined dense fields and the buttons acting on them.
 

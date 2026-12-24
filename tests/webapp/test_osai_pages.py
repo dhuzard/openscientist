@@ -563,6 +563,59 @@ async def test_expert_choices_survive_collapse_save_and_reload(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limit", "mode", "summary"),
+    [
+        (1, "coinvestigate", "Coinvestigate · 1 iteration · No feedback pause"),
+        (
+            2,
+            "coinvestigate",
+            "Coinvestigate · 2 iterations · May pause between iterations for feedback",
+        ),
+        (1, "autonomous", "Autonomous · 1 iteration"),
+    ],
+)
+async def test_role_card_shows_feedback_pause_expectation_after_save_and_reload(
+    database: Forwarder,
+    plan_page: PlanPage,
+    test_engine: AsyncEngine,
+    limit: int,
+    mode: str,
+    summary: str,
+) -> None:
+    async with user_simulation(
+        root=_detail_page(plan_page.owner, plan_page.plan_job.id)
+    ) as browser:
+        browser.http_client.cookies.set("session_token", plan_page.owner.token)
+        await browser.open("/")
+        browser.find("OSAI settings").click()
+        await browser.should_see(kind=ui.select, content="Agent")
+        with browser:
+            [card] = [
+                c for c in browser.find(ui.card).elements if c.props.get("data-run-key") == "lit-b"
+            ]
+            [iterations] = [e for e in card.descendants() if isinstance(e, ui.number)]
+            [mode_field] = [e for e in card.descendants() if isinstance(e, ui.toggle)]
+            iterations.set_value(limit)
+            mode_field.set_value(mode)
+        browser.find("OSAI settings").click()
+        await browser.should_see(f"Literature scout · {summary}")
+        if mode == "autonomous":
+            await browser.should_not_see("No feedback pause")
+            await browser.should_not_see("May pause between iterations for feedback")
+        browser.find("Save plan").click()
+        await browser.should_see("Plan saved", retries=30)
+        edited = (await _plan_row(test_engine, plan_page.plan_job.id)).edited
+        assert edited is not None
+        assert edited["runs"][1]["max_iterations"] == limit
+        assert edited["runs"][1]["investigation_mode"] == mode
+        assert not await _launched(test_engine, plan_page)
+        await browser.open("/")
+        await browser.should_see(f"Literature scout · {summary}")
+        await browser.should_not_see(kind=ui.select, content="Agent")
+
+
+@pytest.mark.asyncio
 async def test_a_new_admin_limit_reveals_the_affected_run_and_stops_launch(
     database: Forwarder,
     plan_page: PlanPage,

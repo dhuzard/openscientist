@@ -46,6 +46,7 @@ from openscientist.webapp_components.components.banners import render_alert_bann
 from openscientist.webapp_components.components.common import (
     STATUS_COLORS,
     SettingsButton,
+    feedback_pause_summary,
     render_dialog_actions,
     render_field_row,
 )
@@ -411,6 +412,10 @@ class PlanEditor:
             run["investigation_mode"].capitalize(),
             limit,
         ]
+        if run["investigation_mode"] == "coinvestigate" and (
+            pause := feedback_pause_summary(count)
+        ):
+            parts.append(pause)
         if run["uses_data"]:
             parts.append("Uploaded data")
         if run["use_hypotheses"] or (role and role.use_hypotheses):

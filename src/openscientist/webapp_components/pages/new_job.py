@@ -24,7 +24,11 @@ from openscientist.webapp_components.components.banners import (
     render_config_error_banner,
     render_pending_approval_notice,
 )
-from openscientist.webapp_components.components.common import SettingsButton, render_field_row
+from openscientist.webapp_components.components.common import (
+    SettingsButton,
+    feedback_pause_summary,
+    render_field_row,
+)
 from openscientist.webapp_components.components.navigation import render_navigator
 from openscientist.webapp_components.utils.permissions import revalidate_session
 from openscientist.webapp_components.utils.session import (
@@ -398,25 +402,30 @@ async def new_job_page() -> None:
 
                 with ui.column().classes("gap-0"):
                     coinvestigate_mode = ui.switch("Coinvestigate Mode", value=False)
-                    ui.label("Pauses between iterations for your feedback.").classes(
-                        "text-sm text-gray-600 ml-12"
+                    ui.label(
+                        "Coinvestigate can pause for feedback if the limit is above one."
+                    ).classes("text-sm text-gray-600 ml-12").bind_visibility_from(
+                        coinvestigate_mode, "value", value=False
                     )
-                    ui.label("Continues automatically after 15 minutes.").classes(
-                        "text-xs text-orange-700 ml-12"
-                    )
+                    feedback_timeout = ui.label(
+                        "Feedback pauses end automatically after 15 minutes."
+                    ).classes("text-xs text-orange-700 ml-12")
 
         def summarize_settings() -> None:
             count = max_iterations.value
             parts = ["Coinvestigate" if coinvestigate_mode.value else "Autonomous"]
+            shows_timeout = False
             if count is None or iteration_error(count):
                 parts.append("Check iteration limit")
             else:
                 parts.append(f"Up to {count:g} iteration{'s' if count != 1 else ''}")
-                if count == 1 and coinvestigate_mode.value:
-                    parts.append("No feedback pause")
+                if coinvestigate_mode.value and (pause := feedback_pause_summary(count)):
+                    parts.append(pause)
+                    shows_timeout = count > 1
             if use_hypotheses.value:
                 parts.append("Hypothesis generation")
             summary.text = " · ".join(parts)
+            feedback_timeout.set_visibility(shows_timeout)
 
         max_iterations.on_value_change(summarize_settings)
         use_hypotheses.on_value_change(summarize_settings)

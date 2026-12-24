@@ -128,12 +128,22 @@ async def test_discovery_draft_survives_collapsing_settings_and_changing_mode(
     assert response.status_code == 200
     await browser.should_see("Uploaded:", retries=50)
     browser.find("Discovery settings").click()
-    browser.find(ui.number).clear().type("4")
+    timeout = "Feedback pauses end automatically after 15 minutes."
+    await browser.should_not_see(timeout)
     browser.find("Hypothesis Generation").click()
     browser.find("Coinvestigate Mode").click()
+    await browser.should_see(timeout)
+    browser.find(ui.number).clear()
+    await browser.should_see("Check iteration limit")
+    await browser.should_not_see(timeout)
+    browser.find(ui.number).type("4")
+    await browser.should_see(timeout)
     browser.find("Discovery settings").click()
     await browser.should_not_see(ui.number)
-    summary = "Coinvestigate · Up to 4 iterations · Hypothesis generation"
+    summary = (
+        "Coinvestigate · Up to 4 iterations · May pause between iterations for feedback"
+        " · Hypothesis generation"
+    )
     await browser.should_see(summary)
     [mode] = browser.find(ui.toggle).elements
     with browser:
@@ -154,6 +164,32 @@ async def test_discovery_draft_survives_collapsing_settings_and_changing_mode(
     assert job.investigation_mode == "coinvestigate"
     assert job.use_hypotheses
     assert (tmp_path / str(job.id) / "data" / "sites.csv").read_bytes() == b"depth\n4\n"
+
+
+async def test_coinvestigate_shows_no_pause_when_the_admin_cap_is_one(
+    new_job_browser: SimulatedBrowser,
+    signed_in_job_user: tuple[User, str],
+    test_engine: AsyncEngine,
+) -> None:
+    await set_admin_settings_row(
+        test_engine, max_concurrent_jobs=0, max_iterations=1, osai_enabled=True
+    )
+    browser = new_job_browser
+    await browser.open("/")
+    await browser.should_see("Autonomous · Up to 1 iteration")
+    await browser.should_not_see("No feedback pause")
+    browser.find("Discovery settings").click()
+    browser.find("Coinvestigate Mode").click()
+    await browser.should_not_see("Feedback pauses end automatically after 15 minutes.")
+    browser.find("Discovery settings").click()
+    await browser.should_see("Coinvestigate · Up to 1 iteration · No feedback pause")
+    browser.find(ui.textarea).type("Why do corals bleach?")
+    browser.find("Start Discovery").click()
+    await browser.should_see("created and started!", retries=100)
+    async with AsyncSession(test_engine) as db:
+        job = (await db.scalars(select(Job).where(Job.owner_id == signed_in_job_user[0].id))).one()
+    assert job.max_iterations == 1
+    assert job.investigation_mode == "coinvestigate"
 
 
 async def test_submit_reveals_and_focuses_invalid_discovery_setting(

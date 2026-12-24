@@ -162,6 +162,8 @@ Fields and the buttons acting on them sit in `render_field_row()` from `openscie
 
 Use `SettingsButton(label)` from `openscientist.webapp_components.components.common`. Bind the settings container with `.bind_visibility_from(button, "expanded")` to preserve its fields. Set `button.expanded = True` before focusing a hidden invalid field.
 
+Use `feedback_pause_summary(max_iterations)` from the same module for Coinvestigate settings summaries.
+
 ### Agent Markdown
 
 Render any markdown written by the agent or an LLM (chat replies, reports) with `render_agent_markdown(content)` from `openscientist.webapp_components.components.agent_markdown`, never with a bare `ui.markdown`. It strips scripts, styles, forms and remote images before the content reaches the page.
