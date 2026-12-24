@@ -168,10 +168,15 @@ class PlanEditor:
             heading.set_text("Next run · Unsaved edits" if changed else "Next run")
             current = self._run_summary(run)
             summary.set_text(current)
-            before = self._run_summary(saved.model_dump(mode="json")) if changed and saved else None
-            previous.set_visibility(before is not None and before != current)
-            if before:
-                previous.set_text(f"Saved settings · {before}")
+            lines = []
+            if changed and saved:
+                if (run["title"] or "").strip() != saved.title:
+                    lines.append(f"Saved title · {saved.title}")
+                before = self._run_summary(saved.model_dump(mode="json"))
+                if before != current:
+                    lines.append(f"Saved settings · {before}")
+            previous.set_text("\n".join(lines))
+            previous.set_visibility(bool(lines))
         if not self.launch_all.enabled:
             self.refresh_statuses(validity_only=True)
 
@@ -582,8 +587,10 @@ class PlanEditor:
                 ).classes("max-w-full break-words text-gray-700")
             with ui.column().classes("w-full gap-0 text-sm"):
                 heading = ui.label().classes("font-bold")
-                summary = ui.label().classes("max-w-full break-words text-primary")
-                previous = ui.label().classes("max-w-full break-words text-gray-600")
+                summary = ui.label().classes("max-w-full break-words text-blue-800")
+                previous = ui.label().classes(
+                    "max-w-full break-words whitespace-pre-line text-gray-600"
+                )
                 self.next_runs[key] = heading, summary, previous
             ui.label().bind_text_from(run, "research_question").classes(
                 "text-sm max-w-full break-words"

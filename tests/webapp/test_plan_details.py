@@ -140,6 +140,44 @@ async def test_missing_attempt_fields_are_unknown_and_launch_saves_the_whole_dra
         await browser.should_not_see("Unsaved edits")
 
 
+async def test_renaming_a_run_keeps_its_saved_title_visible_until_save(
+    database: Forwarder, plan_page: PlanPage
+) -> None:
+    page = plan_page
+    async with user_simulation(root=_detail_page(page.owner, page.plan_job.id)) as browser:
+        browser.http_client.cookies.set("session_token", page.owner.token)
+        await browser.open("/")
+        browser.find("OSAI settings").click()
+        with browser:
+            [card] = [
+                c for c in browser.find(ui.card).elements if c.props.get("data-run-key") == "lit-a"
+            ]
+            [title] = [
+                e for e in card.descendants() if isinstance(e, ui.input) and e.label == "Title"
+            ]
+            title.set_value("Recheck the follow-up cohort")
+        previous = "Saved title · The lit-a run"
+        await browser.should_see(previous)
+        browser.find("OSAI settings").click()
+        await browser.should_see(previous)
+        browser.find("OSAI settings").click()
+        with browser:
+            title.set_value("")
+        await browser.should_see(previous)
+        with browser:
+            title.set_value("The lit-a run")
+        await browser.should_not_see(previous)
+        with browser:
+            title.set_value("Recheck the follow-up cohort")
+            [limit] = [e for e in card.descendants() if isinstance(e, ui.number)]
+            limit.set_value(4)
+        await browser.should_see(previous)
+        await browser.should_see("Saved settings · Literature scout")
+        browser.find("Save plan").click()
+        await browser.should_see("Plan saved", retries=30)
+        await browser.should_not_see(previous)
+
+
 async def test_attempts_link_to_their_own_log_and_keep_the_draft(
     database: Forwarder, plan_page: PlanPage, test_engine: AsyncEngine
 ) -> None:
