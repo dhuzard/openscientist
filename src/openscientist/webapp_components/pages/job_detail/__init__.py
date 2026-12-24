@@ -170,14 +170,15 @@ async def _build_job_detail_context(job_id: str) -> _JobDetailContext | None:
     job_dir = job_manager.jobs_dir / job_id
     ks_data, action_counts, ks_load_error = await _load_knowledge_state(job_id, user_id)
 
-    # Derive progress from already-loaded KS data instead of loading it again via get_job()
+    probe = await _page_snapshot(job_id, user_id, job_dir)
+    if probe is None:
+        return None
+    db_job, snapshot = probe
     iterations_completed, findings_count = _derive_progress_from_ks(
         ks_data, db_job.status, db_job.current_iteration
     )
     job_info = JobInfo.from_db_model(db_job, iterations_completed, findings_count)
-    probe = await _page_snapshot(job_id, user_id, job_dir)
-    snapshot = probe[1] if probe is not None else None
-    spend = snapshot.job.spend if snapshot is not None else 0.0
+    spend = snapshot.job.spend
     show_costs = await costs_visible(is_current_user_admin())
     attachments = await _load_attachments(job_id, user_id) if direct_access else []
     dialogs = _create_page_dialogs(job_id, job_manager, user_id, is_owner)
@@ -257,6 +258,7 @@ async def _render_job_tabs(context: _JobDetailContext) -> None:
     report_tooltip = _report_tab_tooltip(context.job_info.status)
     chat_tooltip = _chat_tab_tooltip(context.job_info.status)
     with ui.tabs().classes("w-full") as tabs:
+        progress_tab = ui.tab("Progress")
         timeline_tab = ui.tab("Research Log")
         report_tab = ui.tab("Report")
         if report_tooltip is not None:
@@ -269,10 +271,11 @@ async def _render_job_tabs(context: _JobDetailContext) -> None:
             with chat_tab:
                 ui.tooltip(chat_tooltip)
 
-    tabs.set_value(timeline_tab)
+    tabs.set_value(progress_tab)
 
+    progress_pane = _tab_pane(tabs, progress_tab)
     with _tab_pane(tabs, timeline_tab):
-        start_timeline_polling = await _render_timeline_tab(context)
+        start_timeline_polling = await _render_timeline_tab(context, progress_pane)
     with _tab_pane(tabs, report_tab):
         _render_report_tab(context, tabs, report_tab)
     with _tab_pane(tabs, chat_tab):
