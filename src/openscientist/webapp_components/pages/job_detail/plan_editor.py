@@ -27,7 +27,7 @@ from openscientist.osai.launch import (
     parse_plan,
     plan_commitment,
     plan_jobs,
-    run_state,
+    run_view,
     save_plan,
     summarize_plan,
 )
@@ -54,7 +54,7 @@ from openscientist.webapp_components.pages.job_detail.plan_details import (
     attempt_summaries,
     run_mode_summary,
 )
-from openscientist.webapp_components.pages.job_detail.plan_graph import render_plan_graph
+from openscientist.webapp_components.pages.job_detail.plan_inspector import PlanInspector
 from openscientist.webapp_components.utils.client_guard import session_checked_timer
 from openscientist.webapp_components.utils.permissions import (
     current_job_access,
@@ -127,6 +127,7 @@ class PlanEditor:
         self.analysis_sections: dict[int, ui.expansion] = {}
         self.list_text = {name: "\n".join(self.working.get(name) or []) for name in _LIST_FIELDS}
         self.jobs = jobs
+        self.inspector: PlanInspector
         self.status_slots: dict[str, ui.element] = {}
         self.problems: tuple[str, list[str]] | None = None
         self.busy = False
@@ -156,6 +157,9 @@ class PlanEditor:
         plan = self._current_plan()
         state = "Saved proposal" if self.is_proposal else "Saved plan"
         self.save_state.set_text(state if plan == self.saved else "Unsaved edits")
+        self.inspector.update(
+            plan or self.saved, self.jobs, saved=plan == self.saved, invalid=plan is None
+        )
         for run in self.working["runs"]:
             key = run["key"]
             heading, summary, previous = self.next_runs[key]
@@ -488,14 +492,16 @@ class PlanEditor:
             with slot:
                 self._render_status(key, run, plan)
         self.render_summary.refresh()
-        self.render_graph.refresh()
+        self.inspector.update(
+            plan or self.saved, self.jobs, saved=plan == self.saved, invalid=plan is None
+        )
 
     # ----- rendering -----
 
     def _render_status(self, key: str, run: RunSpec | None, plan: PlanSpec | None) -> None:
         run_jobs = self.jobs.of(key)
         state = (
-            run_state(run, plan, self.jobs)
+            run_view(run, plan, self.jobs, self.user_id).state
             if run is not None and plan is not None
             else active_run_state(run_jobs)
         )
@@ -528,9 +534,9 @@ class PlanEditor:
         self.render_commitment.refresh()
         if plan is None or not plan.runs:
             return
-        ui.label(summarize_plan(plan, self.jobs).text).classes("text-sm text-gray-700").props(
-            'data-testid="plan-summary"'
-        )
+        ui.label(summarize_plan(plan, self.jobs, self.user_id).text).classes(
+            "text-sm text-gray-700"
+        ).props('data-testid="plan-summary"')
 
     @ui.refreshable_method
     def render_commitment(self) -> None:
@@ -538,12 +544,17 @@ class PlanEditor:
         if plan is not None and (text := plan_commitment(plan, self.jobs).text):
             ui.label(text).classes("text-sm text-gray-700").props('data-testid="plan-commitment"')
 
-    @ui.refreshable_method
     def render_graph(self) -> None:
-        plan = self._current_plan()
-        if plan is None:
-            return
-        render_plan_graph(plan, agent_names(self.catalog), self.jobs)
+        self.inspector = PlanInspector(
+            self.plan_job_id, self.user_id, agent_names(self.catalog), self._show_run
+        )
+
+    def _show_run(self, key: str) -> None:
+        if slot := self.status_slots.get(key):
+            ui.run_javascript(
+                f"const card = getHtmlElement({slot.id})?.closest('[data-run-key]');"
+                "card?.scrollIntoView({block:'center'});card?.focus({preventScroll:true})"
+            )
 
     @ui.refreshable_method
     def render_runs(self) -> None:
@@ -553,7 +564,6 @@ class PlanEditor:
         self.analysis_sections = {}
         plan = self._current_plan()
         self.launch_all.set_enabled(plan is not None)
-        self.render_graph()
         self.render_summary()
         runs: list[dict[str, Any]] = self.working["runs"]
         for index, run in enumerate(runs):
@@ -572,7 +582,7 @@ class PlanEditor:
     ) -> None:
         key = run["key"]
         others = {other["key"]: other["title"] for other in runs if other["key"] != key}
-        with ui.card().classes("w-full gap-2").props(f'data-run-key="{key}"'):
+        with ui.card().classes("w-full gap-2").props(f'data-run-key="{key}" tabindex="-1"'):
             ui.label().bind_text_from(run, "title").classes(
                 "text-subtitle1 font-bold max-w-full break-words"
             )

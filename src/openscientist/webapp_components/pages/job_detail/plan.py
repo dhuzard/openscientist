@@ -151,6 +151,7 @@ async def render_plan_tab(context: _JobDetailContext) -> Callable[[], None]:
             render_plan_details(editor)
     editor.render_actions()
     ui.label("Runs").classes("text-h6 mt-2")
+    editor.render_graph()
     editor.render_runs()
 
     def start_polling() -> None:

@@ -261,8 +261,79 @@ def run_state(run: RunSpec, plan: PlanSpec, jobs: PlanJobs) -> RunState:
     return RunState(f"Last job {JobStatus(latest.status).value}", True, action, "failed")
 
 
-def summarize_plan(plan: PlanSpec, jobs: PlanJobs) -> PlanSummary:
-    kinds = Counter(run_state(run, plan, jobs).kind for run in plan.runs)
+@dataclass(frozen=True)
+class RunAttempt:
+    run_key: str
+    job_id: UUID
+    number: int
+    status: str
+
+
+@dataclass(frozen=True)
+class RunView:
+    state: RunState
+    latest: RunAttempt | None
+    eligible: tuple[RunAttempt, ...]
+    delivered: tuple[RunAttempt, ...]
+
+
+def run_view(run: RunSpec, plan: PlanSpec, jobs: PlanJobs, owner_id: UUID) -> RunView:
+    """Resolve report references only against jobs the plan owner can still access."""
+    state = run_state(run, plan, jobs)
+    attempts = jobs.of(run.key)
+    active = attempts.active
+    if state.feedback_job_id and active is not None and active.owner_id != owner_id:
+        state = RunState("Waiting for feedback", False, state.action, "under way")
+
+    eligible = []
+    for key in run.depends_on:
+        needed = plan.run(key)
+        sources = jobs.of(key)
+        source = sources.completed
+        if needed is None or source is None:
+            continue
+        # A visible public job can belong to someone else. _finished_source
+        # rejects it even when an older attempt still belongs to the owner.
+        if source.owner_id != owner_id:
+            if state.can_launch:
+                state = RunState(
+                    f"Blocked: the report from {needed.title} is unavailable.",
+                    False,
+                    state.action,
+                    "blocked",
+                )
+            continue
+        number = sources.jobs.index(source) + 1
+        eligible.append(RunAttempt(key, source.id, number, source.status))
+
+    latest = attempts.latest
+    if latest is None or latest.owner_id != owner_id:
+        return RunView(state, None, tuple(eligible), ())
+
+    # A new success or an edit to depends_on cannot change an earlier hand-off.
+    delivered = []
+    brief = read_brief(RunBrief, latest.brief)
+    if brief is not None:
+        for item in brief.inputs:
+            for number, job in enumerate(jobs.of(item.run_key).jobs, start=1):
+                if job.owner_id == owner_id and str(job.id) == item.job_id:
+                    delivered.append(RunAttempt(item.run_key, job.id, number, job.status))
+                    break
+    return RunView(
+        state,
+        RunAttempt(run.key, latest.id, len(attempts.jobs), latest.status),
+        tuple(eligible),
+        tuple(delivered),
+    )
+
+
+def summarize_plan(plan: PlanSpec, jobs: PlanJobs, owner_id: UUID | None = None) -> PlanSummary:
+    kinds = Counter(
+        run_view(run, plan, jobs, owner_id).state.kind
+        if owner_id
+        else run_state(run, plan, jobs).kind
+        for run in plan.runs
+    )
     return PlanSummary(**{kind.replace(" ", "_"): kinds[kind] for kind in RUN_KINDS})
 
 
