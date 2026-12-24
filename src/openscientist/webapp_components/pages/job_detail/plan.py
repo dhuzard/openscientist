@@ -19,6 +19,7 @@ from openscientist.webapp_components.components.badges import (
 )
 from openscientist.webapp_components.components.banners import render_alert_banner
 from openscientist.webapp_components.pages.job_detail.common import _JobDetailContext
+from openscientist.webapp_components.pages.job_detail.plan_details import render_plan_details
 from openscientist.webapp_components.pages.job_detail.plan_editor import PlanEditor
 from openscientist.webapp_components.pages.job_detail.plan_graph import render_plan_graph
 
@@ -134,19 +135,20 @@ async def render_plan_tab(context: _JobDetailContext) -> Callable[[], None]:
         return _no_op
 
     editor = PlanEditor(context, stored, plan, jobs)
+    await editor.load_attempt_settings(jobs)
     if stored.edited is None:
-        render_alert_banner(
-            title="OSAI's proposal",
-            message=(
-                "Review the plan, change what you want, then launch its runs. Launching "
-                "saves the plan first."
-            ),
-            severity="info",
-        )
+        with ui.column().classes("w-full").bind_visibility_from(editor, "is_proposal"):
+            render_alert_banner(
+                title="OSAI's proposal",
+                message="Review the plan, change what you want, then launch its runs.",
+                severity="info",
+            )
     editor.render_problems()
     with ui.card().classes("w-full gap-2"):
         editor.render_header()
-        _render_references(plan)
+        with ui.column().classes("w-full gap-2").bind_visibility_from(editor.settings, "expanded"):
+            _render_references(plan)
+            render_plan_details(editor)
     editor.render_actions()
     ui.label("Runs").classes("text-h6 mt-2")
     editor.render_runs()

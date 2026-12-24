@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import pytest
+
 from openscientist.osai.launch import (
+    LaunchError,
     launch_ready_runs,
     plan_commitment,
     plan_jobs,
@@ -47,3 +50,15 @@ async def test_the_commitment_counts_the_iterations_of_the_runs_not_launched(
         await _finish(world, job_id)
     await launch_ready_runs(world.manager, plan_id, world.owner)
     assert plan_commitment(saved, await plan_jobs(plan_id, world.owner)).text == ""
+
+
+async def test_dependency_error_points_to_a_field_on_the_cycle(world: World) -> None:
+    proposal = plan(
+        run("a", depends_on=["b"]),
+        run("b", depends_on=["c"]),
+        run("c", depends_on=["b"]),
+    )
+    plan_id = await _planned(world, proposal)
+    with pytest.raises(LaunchError) as refused:
+        await _save(world, plan_id)
+    assert refused.value.field in {("runs", 1, "depends_on"), ("runs", 2, "depends_on")}

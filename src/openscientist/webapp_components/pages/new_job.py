@@ -24,6 +24,11 @@ from openscientist.webapp_components.components.banners import (
     render_config_error_banner,
     render_pending_approval_notice,
 )
+from openscientist.webapp_components.components.common import (
+    SettingsButton,
+    feedback_pause_summary,
+    render_field_row,
+)
 from openscientist.webapp_components.components.navigation import render_navigator
 from openscientist.webapp_components.utils.permissions import revalidate_session
 from openscientist.webapp_components.utils.session import (
@@ -82,6 +87,7 @@ async def _submit_job(
     max_iterations: ui.number,
     use_hypotheses: ui.switch,
     coinvestigate_mode: ui.switch,
+    settings_button: SettingsButton | None = None,
 ) -> None:
     """Validate input and create a new discovery job."""
     user_info = await revalidate_session()
@@ -93,8 +99,9 @@ async def _submit_job(
         ui.notify("Your account is pending administrator approval.", type="warning")
         return
 
-    question = research_question.value.strip()
+    question = (research_question.value or "").strip()
     if not question:
+        research_question.run_method("focus")
         ui.notify("Please enter a research question", type="negative")
         return
 
@@ -119,6 +126,13 @@ async def _submit_job(
         clear_uploaded_files(session_id)
         ui.navigate.to(f"/job/{job_id}")
     except (BudgetExceededError, IterationLimitError) as exc:
+        if isinstance(exc, IterationLimitError) and settings_button is not None:
+            # The administrator can lower the cap while this form is open.
+            cap = (await current_admin_settings()).max_iterations
+            max_iterations.min = min(2, cap)
+            max_iterations.max = cap
+            settings_button.expanded = True
+            max_iterations.run_method("focus")
         logger.warning("Job creation refused by an admin limit: %s", exc)
         message = str(exc)
         if not await costs_visible(is_current_user_admin()):
@@ -140,8 +154,9 @@ async def _start_osai(*, job_manager: Any, session_id: str, goal: ui.textarea) -
     if not user_info["can_start_jobs"]:
         ui.notify("Your account is pending administrator approval.", type="warning")
         return
-    text = goal.value.strip()
+    text = (goal.value or "").strip()
     if len(text) < 10:
+        goal.run_method("focus")
         ui.notify("Describe your goal in at least 10 characters", type="negative")
         return
     try:
@@ -295,6 +310,8 @@ async def new_job_page() -> None:
                 "no-caps rounded unelevated toggle-color=primary"
             )
             mode.set_visibility(len(modes) > 1)
+            if not admin.osai_enabled:
+                ui.label("Discovery job").classes("text-sm text-gray-600")
 
         with (
             ui.row()
@@ -303,16 +320,20 @@ async def new_job_page() -> None:
         ):
             ui.icon("auto_awesome", color="indigo", size="md")
             ui.label(
-                "OSAI searches the literature for your goal and drafts a research plan: a "
-                "precise research question, and runs of specialised agents with the skills "
-                "and tools each needs. You review and edit the plan, then launch its runs."
+                "OSAI searches the literature and drafts a plan in one iteration. "
+                "Review roles, tools and limits before you launch any runs."
             ).classes("text-sm text-indigo-900 flex-1")
 
         research_question = (
             ui.textarea(
                 label="Research Question",
                 placeholder="e.g., What interesting patterns can be found in the attached data, and what biological mechanisms explain them?",
-                validation={"Too short": lambda value: len(value) >= 10},
+                validation={
+                    "Enter a research question": lambda value: bool((value or "").strip()),
+                    "Describe your goal in at least 10 characters": lambda value: (
+                        mode.value != _OSAI or len(value.strip()) >= 10
+                    ),
+                },
             )
             .classes("w-full")
             .props("outlined autogrow input-style={'minHeight': '72px'}")
@@ -320,7 +341,7 @@ async def new_job_page() -> None:
 
         def show_mode(value: str) -> None:
             if value == _OSAI:
-                research_question.label = "Your goal: a question, a prompt or a research interest"
+                research_question.label = "Research goal"
                 research_question.props(
                     "placeholder='e.g., I want to understand how gut microbiota affect anxiety "
                     "in mice, and what my attached behaviour data says about it'"
@@ -332,17 +353,33 @@ async def new_job_page() -> None:
                     "attached data, and what biological mechanisms explain them?'"
                 )
 
+            if research_question.value:
+                research_question.validate()
+
         mode.on_value_change(lambda e: show_mode(e.value))
 
         _JobUpload(session_id, max_file_size_mb).classes("w-full os-compact-upload")
 
-        ui.separator().bind_visibility_from(mode, "value", value=_DISCOVERY)
-
         with (
-            ui.row()
-            .classes("w-full items-start gap-x-8 gap-y-4")
+            ui.column()
+            .classes("w-full gap-3")
             .bind_visibility_from(mode, "value", value=_DISCOVERY)
         ):
+            with ui.row().classes("w-full items-center gap-3"):
+                settings_button = SettingsButton("Discovery settings")
+                summary = ui.label().classes("text-sm text-gray-700").props("aria-live=polite")
+            panel = render_field_row().bind_visibility_from(settings_button, "expanded")
+
+        def iteration_error(value: float | None) -> str | None:
+            if value is None or not float(value).is_integer():
+                return "Enter a whole number"
+            if value < max_iterations.min:
+                return f"At least {max_iterations.min:g}"
+            if value > max_iterations.max:
+                return f"At most {max_iterations.max:g}"
+            return None
+
+        with panel:
             max_iterations = (
                 ui.number(
                     label="Max Iterations",
@@ -350,17 +387,13 @@ async def new_job_page() -> None:
                     min=min(2, iteration_cap),
                     max=iteration_cap,
                     step=1,
-                    validation={
-                        f"At most {iteration_cap}": lambda value: (
-                            value is None or value <= iteration_cap
-                        )
-                    },
+                    validation=iteration_error,
                 )
-                .classes("w-28")
+                .classes("w-36")
                 .props("outlined dense")
             )
 
-            with ui.column().classes("flex-1 gap-3"):
+            with ui.column().classes("flex-1 min-w-48 gap-3"):
                 with ui.column().classes("gap-0"):
                     use_hypotheses = ui.switch("Hypothesis Generation", value=False)
                     ui.label("Track scientific hypotheses across iterations.").classes(
@@ -369,12 +402,35 @@ async def new_job_page() -> None:
 
                 with ui.column().classes("gap-0"):
                     coinvestigate_mode = ui.switch("Coinvestigate Mode", value=False)
-                    ui.label("Pauses after each iteration for your feedback.").classes(
-                        "text-sm text-gray-600 ml-12"
-                    )
                     ui.label(
-                        "Stay near your computer. Auto-continues after 15 min without a response."
+                        "Coinvestigate can pause for feedback if the limit is above one."
+                    ).classes("text-sm text-gray-600 ml-12").bind_visibility_from(
+                        coinvestigate_mode, "value", value=False
+                    )
+                    feedback_timeout = ui.label(
+                        "Feedback pauses end automatically after 15 minutes."
                     ).classes("text-xs text-orange-700 ml-12")
+
+        def summarize_settings() -> None:
+            count = max_iterations.value
+            parts = ["Coinvestigate" if coinvestigate_mode.value else "Autonomous"]
+            shows_timeout = False
+            if count is None or iteration_error(count):
+                parts.append("Check iteration limit")
+            else:
+                parts.append(f"Up to {count:g} iteration{'s' if count != 1 else ''}")
+                if coinvestigate_mode.value and (pause := feedback_pause_summary(count)):
+                    parts.append(pause)
+                    shows_timeout = count > 1
+            if use_hypotheses.value:
+                parts.append("Hypothesis generation")
+            summary.text = " · ".join(parts)
+            feedback_timeout.set_visibility(shows_timeout)
+
+        max_iterations.on_value_change(summarize_settings)
+        use_hypotheses.on_value_change(summarize_settings)
+        coinvestigate_mode.on_value_change(summarize_settings)
+        summarize_settings()
 
         with ui.row().classes("w-full justify-end"):
 
@@ -389,6 +445,9 @@ async def new_job_page() -> None:
                             session_id=session_id,
                             goal=research_question,
                         )
+                    elif not max_iterations.validate():
+                        settings_button.expanded = True
+                        max_iterations.run_method("focus")
                     else:
                         await _submit_job(
                             job_manager=job_manager,
@@ -397,6 +456,7 @@ async def new_job_page() -> None:
                             max_iterations=max_iterations,
                             use_hypotheses=use_hypotheses,
                             coinvestigate_mode=coinvestigate_mode,
+                            settings_button=settings_button,
                         )
                 finally:
                     submit_button.enable()
