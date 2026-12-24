@@ -69,11 +69,17 @@ class LaunchError(Exception):
     """Why a plan or a run was not started or saved, in words for the owner."""
 
     def __init__(
-        self, message: str, problems: Iterable[str] = (), *, field: FieldPath = ()
+        self,
+        message: str,
+        problems: Iterable[str] = (),
+        *,
+        field: FieldPath = (),
+        field_message: str | None = None,
     ) -> None:
         super().__init__(message)
         self.problems = list(problems)
         self.field = field
+        self.field_message = field_message
 
 
 @dataclass(frozen=True)
@@ -769,6 +775,14 @@ def parse_plan(value: object) -> PlanSpec:
         for item in errors:
             place = " > ".join(str(part) for part in item["loc"])
             problems.append(f"{place}: {item['msg']}")
+        first = errors[0]
+        message = first["msg"]
+        if first["type"] == "string_too_short":
+            minimum = first["ctx"]["min_length"]
+            message = f"Use at least {minimum} character{'s' if minimum != 1 else ''}."
         raise LaunchError(
-            "The plan has problems to fix first.", problems, field=errors[0]["loc"]
+            "The plan has problems to fix first.",
+            problems,
+            field=first["loc"],
+            field_message=message,
         ) from error

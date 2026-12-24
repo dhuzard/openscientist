@@ -781,6 +781,7 @@ async def test_live_feedback_survives_another_runs_draft(
     assert _buttons(client, "Launch all ready runs")[0].enabled == bool(title)
     assert any(button.enabled for button in _buttons(client, "Launch")) == bool(title)
     if not title:
+        assert field.error == "Use at least 3 characters."
         with client:
             field.set_value("A corrected title")
         assert not field.error

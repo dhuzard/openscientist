@@ -170,7 +170,7 @@ class PlanEditor:
             path = path[:-1]
         field = self.fields.get(path)
         if isinstance(field, (ui.input, ui.textarea, ui.select, ui.number)):
-            field.error = error.problems[0]
+            field.error = error.field_message or error.problems[0]
         if not focus:
             return
         self.settings.expanded = True
