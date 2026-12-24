@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from nicegui import ui
+from nicegui.binding import BindableProperty
 from sqlalchemy import select
 
 from openscientist.database.models import User
@@ -195,6 +196,25 @@ def render_table_search(
         run_search = on_search
         search.on_value_change(lambda event: run_search(event.value or ""))
     return search
+
+
+class SettingsButton(ui.button):
+    """Keep the form mounted so closing settings preserves edits and validation."""
+
+    expanded = BindableProperty(on_change=lambda button, value: button._update_state(value))
+
+    def __init__(self, label: str) -> None:
+        super().__init__(label, icon="tune", on_click=self._toggle)
+        self.props("outline no-caps")
+        self.expanded = False
+        self._update_state(False)
+
+    def _toggle(self) -> None:
+        self.expanded = not self.expanded
+
+    def _update_state(self, expanded: bool) -> None:
+        self.props["aria-expanded"] = str(expanded).lower()
+        self.props["icon-right"] = "expand_less" if expanded else "expand_more"
 
 
 def render_field_row() -> ui.row:

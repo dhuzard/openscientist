@@ -11,6 +11,7 @@ import difflib
 import json
 import logging
 import re
+from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Literal, Self
 
 from pydantic import (
@@ -295,14 +296,11 @@ def agent_names(catalog: Catalog) -> dict[str, str]:
 
 
 def _dependency_cycle(runs: list[RunSpec]) -> str | None:
-    """A run on a dependency cycle, or None when the runs can be ordered."""
-    waiting = {run.key: set(run.depends_on) for run in runs}
-    while waiting:
-        ready = [key for key, needs in waiting.items() if not needs & waiting.keys()]
-        if not ready:
-            return sorted(waiting)[0]
-        for key in ready:
-            del waiting[key]
+    """Focus a run on the cycle itself, since downstream runs cannot break it."""
+    try:
+        TopologicalSorter({run.key: run.depends_on for run in runs}).prepare()
+    except CycleError as error:
+        return str(error.args[1][0])
     return None
 
 
@@ -320,47 +318,61 @@ def _unknown(label: str, chosen: list[str], known: set[str]) -> str | None:
     return f"unknown {label} {', '.join(unknown)}{hint}. Use only the {label} keys of the catalog."
 
 
-def _run_problems(run: RunSpec, catalog: Catalog, keys: set[str]) -> list[str]:
+type FieldPath = tuple[str | int, ...]
+
+
+def _run_problems(run: RunSpec, catalog: Catalog, keys: set[str]) -> list[tuple[str, str]]:
     where = f'Run "{run.key}"'
-    problems: list[str] = []
+    problems: list[tuple[str, str]] = []
+
+    def add(field: str, message: str) -> None:
+        problems.append((field, f"{where}: {message}"))
+
     agent = catalog.agent(run.agent)
     if agent is None:
         known = ", ".join(a.key for a in catalog.agents)
-        problems.append(f'{where}: there is no agent "{run.agent}". Choose one of: {known}.')
-    for label, chosen, known_keys in (
-        ("skill", run.skills, {skill.key for skill in catalog.skills}),
-        ("tool", run.tools or [], {tool.key for tool in catalog.tools}),
-        ("MCP server", run.mcp_servers, {server.key for server in catalog.mcp_servers}),
+        add("agent", f'there is no agent "{run.agent}". Choose one of: {known}.')
+    for field, label, chosen, known_keys in (
+        ("skills", "skill", run.skills, {skill.key for skill in catalog.skills}),
+        ("tools", "tool", run.tools or [], {tool.key for tool in catalog.tools}),
+        (
+            "mcp_servers",
+            "MCP server",
+            run.mcp_servers,
+            {server.key for server in catalog.mcp_servers},
+        ),
     ):
         if (said := _unknown(label, chosen, known_keys)) is not None:
-            problems.append(f"{where}: {said}")
+            add(field, said)
     if run.max_iterations > catalog.limits.max_iterations:
-        problems.append(
-            f"{where}: asks for {run.max_iterations} iterations and a run may have at most "
-            f"{catalog.limits.max_iterations}."
+        add(
+            "max_iterations",
+            f"asks for {run.max_iterations} iterations and a run may have at most "
+            f"{catalog.limits.max_iterations}.",
         )
     if run.key in run.depends_on:
-        problems.append(f"{where}: depends on itself.")
+        add("depends_on", "depends on itself.")
     missing = [key for key in run.depends_on if key not in keys]
     if missing:
-        problems.append(
-            f"{where}: depends on {', '.join(sorted(missing))}, which is not a run of this plan."
+        add(
+            "depends_on",
+            f"depends on {', '.join(sorted(missing))}, which is not a run of this plan.",
         )
     if agent is not None and agent.needs_data and not catalog.data_files:
-        problems.append(
-            f'{where}: the agent "{agent.key}" works on uploaded data, and no file was '
-            "uploaded. Choose an agent that works without data."
+        add(
+            "agent",
+            f'the agent "{agent.key}" works on uploaded data, and no file was '
+            "uploaded. Choose an agent that works without data.",
         )
     elif run.uses_data and not catalog.data_files:
-        problems.append(f"{where}: uses the uploaded data, and no file was uploaded.")
+        add("uses_data", "uses the uploaded data, and no file was uploaded.")
     elif agent is not None and agent.needs_data and run.uses_data is False:
-        problems.append(
-            f'{where}: the agent "{agent.key}" works on uploaded data, so the run must use it.'
-        )
+        add("uses_data", f'the agent "{agent.key}" works on uploaded data, so the run must use it.')
     if agent is not None and agent.needs_inputs and not run.depends_on:
-        problems.append(
-            f'{where}: the agent "{agent.key}" reads the reports of earlier runs, so the '
-            "run must depend on at least one."
+        add(
+            "depends_on",
+            f'the agent "{agent.key}" reads the reports of earlier runs, so the '
+            "run must depend on at least one.",
         )
     return problems
 
@@ -398,6 +410,11 @@ def storage_problems(plan: PlanSpec) -> list[str]:
 def plan_problems(plan: PlanSpec, catalog: Catalog) -> list[str]:
     """What stops the plan from running against ``catalog``, in words the
     planner and the owner can act on. Empty when the plan is sound."""
+    return [message for _, message in plan_field_problems(plan, catalog)]
+
+
+def plan_field_problems(plan: PlanSpec, catalog: Catalog) -> list[tuple[FieldPath, str]]:
+    """Use Pydantic's field paths so the editor can locate catalog errors too."""
     problems: list[str] = []
     keys = [run.key for run in plan.runs]
     duplicates = sorted({key for key in keys if keys.count(key) > 1})
@@ -408,14 +425,19 @@ def plan_problems(plan: PlanSpec, catalog: Catalog) -> list[str]:
             f"The plan has {len(plan.runs)} runs and may have at most {catalog.limits.max_runs}."
         )
     problems.extend(storage_problems(plan))
-    for run in plan.runs:
-        problems.extend(_run_problems(run, catalog, set(keys)))
+    located: list[tuple[FieldPath, str]] = [((), message) for message in problems]
+    for index, run in enumerate(plan.runs):
+        for field, message in _run_problems(run, catalog, set(keys)):
+            located.append((("runs", index, field), message))
     if not duplicates and (cycle := _dependency_cycle(plan.runs)) is not None:
-        problems.append(
-            f'The runs depend on each other in a circle that includes "{cycle}", so none of '
-            "them could start."
+        located.append(
+            (
+                ("runs", keys.index(cycle), "depends_on"),
+                f'The runs depend on each other in a circle that includes "{cycle}", so none of '
+                "them could start.",
+            )
         )
-    return problems
+    return located
 
 
 def _built_in_name(key: str) -> str:

@@ -37,13 +37,14 @@ from openscientist.osai.plan import (
     MAX_HANDOFF_FILES,
     AnalysisPlan,
     Catalog,
+    FieldPath,
     PlanSpec,
     RunBrief,
     RunInput,
     RunSpec,
     SiblingRun,
     excerpt,
-    plan_problems,
+    plan_field_problems,
     read_brief,
     resolve_plan,
 )
@@ -67,9 +68,12 @@ _HANDOFF_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 class LaunchError(Exception):
     """Why a plan or a run was not started or saved, in words for the owner."""
 
-    def __init__(self, message: str, problems: Iterable[str] = ()) -> None:
+    def __init__(
+        self, message: str, problems: Iterable[str] = (), *, field: FieldPath = ()
+    ) -> None:
         super().__init__(message)
         self.problems = list(problems)
+        self.field = field
 
 
 @dataclass(frozen=True)
@@ -339,9 +343,13 @@ async def _live_catalog(user_id: UUID, stored: Catalog) -> Catalog:
 
 def _sound(plan: PlanSpec, catalog: Catalog) -> PlanSpec:
     resolved = resolve_plan(plan, catalog)
-    problems = plan_problems(resolved, catalog)
+    problems = plan_field_problems(resolved, catalog)
     if problems:
-        raise LaunchError("The plan has problems to fix first.", problems)
+        raise LaunchError(
+            "The plan has problems to fix first.",
+            [message for _, message in problems],
+            field=problems[0][0],
+        )
     return resolved
 
 
@@ -750,7 +758,10 @@ def parse_plan(value: object) -> PlanSpec:
         return PlanSpec.model_validate(value)
     except ValidationError as error:
         problems = []
-        for item in error.errors():
+        errors = error.errors()
+        for item in errors:
             place = " > ".join(str(part) for part in item["loc"])
             problems.append(f"{place}: {item['msg']}")
-        raise LaunchError("The plan has problems to fix first.", problems) from error
+        raise LaunchError(
+            "The plan has problems to fix first.", problems, field=errors[0]["loc"]
+        ) from error

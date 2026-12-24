@@ -6,6 +6,8 @@ This page describes what the code in this repository does. The sections on limit
 
 ## What it does
 
+For a single investigation, enter your question on **New Job**, optionally attach files and choose **Start Discovery**. The summary shows the investigation mode and iteration limit. Open **Discovery settings** to adjust them or turn on hypotheses. You can switch between discovery and planning without losing the text or files.
+
 1. On the New page, choose **Work with OSAI**, write your goal and optionally upload data files, then choose **Start OSAI**. The goal can be a question, a prompt or a research interest, at least 10 characters.
 2. OSAI runs as a plan job with one iteration. It searches PubMed, then submits a research plan. The plan job has no chat.
 3. When the plan job has completed, its **Research plan** tab shows the plan. You edit it, save it and launch its runs.
@@ -20,6 +22,10 @@ OSAI's proposal is kept as it was submitted. You can drop your edits with **Rese
 OSAI is off until an administrator switches on **Research planning with OSAI** in the admin settings (`admin_settings.osai_enabled`, off by default). While it is off, the New page does not offer **Work with OSAI**, and no plan starts, from the page or the REST API. A plan that was waiting in the queue when OSAI was switched off ends cancelled when its turn comes, with the reason "An administrator switched research planning off.", and the queue moves on. Existing plans stay readable and editable, and their runs still launch.
 
 ## The plan form
+
+Start with the plan summary, open questions and run cards. Each card shows the role, mode and iteration limit, along with choices such as access to uploaded data. Open **OSAI settings** to edit the plan and its runs, add or combine runs, or restore the original proposal. Closing settings keeps your draft on this page. Choose **Save plan** before reloading. If a field needs attention, the editor opens the relevant settings and focuses it.
+
+When a role change affects tools, access to uploaded data or hypotheses, review the proposed changes before confirming. The model comes from the deployment. Within settings, **Developer details** lets the owner compare the proposal, saved settings and current draft. It lists visible job attempts and links to the Research Log for recorded tool inputs. It does not keep a history of every edit.
 
 The owner of a completed plan job can edit these fields.
 
@@ -41,14 +47,14 @@ Each run:
 - **Analysis plan**: what a run that analyses data commits to before it sees a result. It has five optional fields of up to 600 characters each: **Primary outcome**, **Comparison**, **Planned test**, **Controls** and **Minimum effect or power**. The section starts collapsed. Once the run has been launched, its analysis plan can no longer be changed: the fields are disabled, and a save that changes them is refused. A save is compared with the analysis plan in the latest job of the run, whatever was saved or reset in between.
 - **Skills**: skills the run starts with, from the skills enabled in the deployment. Workflow skills are not listed because every run follows them.
 - **Tools**: the optional tools the run starts with. A new run starts with its agent's tools. An empty choice gives the run none of the optional tools, only its harness's own file and shell tools. The tools are `execute_code`, `search_pubmed` and `read_document`, and three Phenix tools where Phenix is installed.
-- **MCP servers**: the servers the run may call. A deployment offers only the built-in `openscientist-tools` server.
+- **MCP servers** lists servers attached to the deployment. An unavailable recommendation appears separately and grants no access. You can remove it from the draft.
 - **Builds on**: the runs whose reports this run reads. See "What a run that builds on others receives" below.
 - **Iterations**: from 1 up to the cap an administrator set for jobs. A new run starts at 5, or at the cap if that is lower.
 - **Hypotheses**: whether the run keeps hypotheses. Unset takes the agent's default.
 - **Uploaded data**: whether the run gets the files uploaded with the goal. Unset gives them to an agent that needs them.
 - **Autonomous** or **Coinvestigate**: the investigation mode of the job.
 
-You can also add a run, with **Add run**, an agent, a title and a question, and remove a run that was never launched. A launched run stays in the plan.
+Choose **Add run** and enter an agent, a title and a question. You can remove an unlaunched run while at least one other run remains. A launched run stays in the plan.
 
 Above the run cards, a graph shows the runs as boxes, with an arrow from each run to the runs that build on it. A box has the colour of the status of the run's latest job, and is light grey for a run that was never launched. Below the graph, a summary line counts the runs that are finished, under way, ready, waiting, blocked and failed, leaving out the counts that are zero.
 
