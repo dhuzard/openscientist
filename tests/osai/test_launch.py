@@ -408,6 +408,56 @@ async def _set_status(world: World, job_id: str, status: JobStatus) -> None:
         await conn.execute(update(Job).where(Job.id == UUID(job_id)).values(status=status.value))
 
 
+async def test_delivered_report_stays_with_the_review_after_a_new_success(world: World) -> None:
+    proposal = plan(run("lit-a"), run("critique", agent="critic", depends_on=["lit-a"]))
+    plan_id = await _planned(world, proposal)
+    saved = await _save(world, plan_id)
+    source, review = saved.runs
+    first = await launch_run(world.manager, plan_id, world.owner, source.key)
+    await _finish(world, first.job_id, report="# First pass\n")
+    retry = await launch_run(world.manager, plan_id, world.owner, source.key)
+    await _set_status(world, retry.job_id, JobStatus.RUNNING)
+    jobs = await plan_jobs(plan_id, world.owner)
+    waiting = launch.run_view(review, saved, jobs, world.owner)
+    assert waiting.state.kind == "waiting" and not waiting.eligible
+    assert not (await launch_ready_runs(world.manager, plan_id, world.owner)).started
+
+    await _set_status(world, retry.job_id, JobStatus.FAILED)
+    jobs = await plan_jobs(plan_id, world.owner)
+    ready = launch.run_view(review, saved, jobs, world.owner)
+    assert ready.state.kind == "ready" and not ready.delivered
+    [eligible] = ready.eligible
+    assert eligible.job_id == UUID(first.job_id) and eligible.number == 1
+    [child] = (await launch_ready_runs(world.manager, plan_id, world.owner)).started
+    await _finish(world, child.job_id)
+    third = await launch_run(world.manager, plan_id, world.owner, source.key)
+    await _finish(world, third.job_id, report="# New result\n")
+    jobs = await plan_jobs(plan_id, world.owner)
+    finished = launch.run_view(review, saved, jobs, world.owner)
+    assert finished.latest and finished.latest.job_id == UUID(child.job_id)
+    assert finished.delivered == (eligible,)
+    [new_source] = finished.eligible
+    assert new_source.job_id == UUID(third.job_id) and new_source.number == 3
+    launched = jobs.of(review.key).latest
+    assert launched is not None
+    [received] = RunBrief.model_validate(launched.brief).inputs
+    assert received.job_id == first.job_id
+    assert (world.jobs_dir / child.job_id / received.file).read_text() == "# First pass\n"
+
+    async with world.engine.begin() as conn:
+        await conn.execute(
+            update(Job)
+            .where(Job.id.in_([eligible.job_id, new_source.job_id]))
+            .values(owner_id=world.other, is_public=True)
+        )
+    jobs = await plan_jobs(plan_id, world.owner)
+    unavailable = launch.run_view(review, saved, jobs, world.owner)
+    assert not unavailable.eligible and not unavailable.delivered
+    assert not unavailable.state.can_launch
+    with pytest.raises(LaunchError, match="must finish before"):
+        await launch_run(world.manager, plan_id, world.owner, review.key)
+
+
 @pytest.mark.parametrize(
     ("status", "words"),
     [(JobStatus.FAILED, "failed"), (JobStatus.CANCELLED, "was cancelled")],
