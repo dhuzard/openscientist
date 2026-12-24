@@ -656,7 +656,9 @@ class PlanEditor:
     def render_header(self) -> None:
         w = self.working
         with ui.row().classes("w-full items-center justify-between"):
-            ui.label().bind_text_from(w, "title").classes("flex-1 text-h6")
+            ui.label().bind_text_from(w, "title").classes(
+                "w-full sm:flex-1 min-w-0 break-words text-h6"
+            )
             self.settings = SettingsButton("OSAI settings")
         with (
             ui.column()
