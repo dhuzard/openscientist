@@ -158,6 +158,10 @@ Every table has the search box from `render_table_search` in `openscientist.weba
 
 Fields and the buttons acting on them sit in `render_field_row()` from `openscientist.webapp_components.components.common`, with every field `outlined dense`. The row lines its children up with the top of the field boxes and gives its buttons the field height, so the space a field with `validation` keeps for its message never pushes a button down. Never align such a row with `items-end` or `items-center`.
 
+### Settings
+
+Use `SettingsButton(label)` from `openscientist.webapp_components.components.common`. Bind the settings container with `.bind_visibility_from(button, "expanded")` to preserve its fields. Set `button.expanded = True` before focusing a hidden invalid field.
+
 ### Agent Markdown
 
 Render any markdown written by the agent or an LLM (chat replies, reports) with `render_agent_markdown(content)` from `openscientist.webapp_components.components.agent_markdown`, never with a bare `ui.markdown`. It strips scripts, styles, forms and remote images before the content reaches the page.

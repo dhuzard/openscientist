@@ -16,21 +16,31 @@ from nicegui.elements.upload_files import SmallFileUpload
 from nicegui.events import GenericEventArguments, UploadEventArguments, handle_event
 from nicegui.page import page
 from nicegui.slot import Slot
+from nicegui.testing import User as SimulatedBrowser
+from nicegui.testing import user_simulation
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from openscientist import web_app
 from openscientist.database.models import Job, Session, User
 from openscientist.exceptions import BudgetExceededError
 from openscientist.job.types import JobStatus
-from openscientist.webapp_components.pages.new_job import _build_upload_session_id, _submit_job
+from openscientist.job_manager import JobManager
+from openscientist.settings import clear_settings_cache
+from openscientist.webapp_components.pages.new_job import (
+    _build_upload_session_id,
+    _submit_job,
+    new_job_page,
+)
 from openscientist.webapp_components.utils.session import (
+    clear_upload_storage,
     clear_uploaded_files,
     get_uploaded_files,
     upload_storage_root,
 )
 from tests.admin_row import reset_admin_settings_row, set_admin_settings_row
 from tests.db_outage import Forwarder
-from tests.webapp.conftest import OpenBrowser, OpenPage, fire_click_twice
+from tests.webapp.conftest import OpenBrowser, OpenPage, drain_outbox, fire_click_twice
 
 
 @pytest_asyncio.fixture
@@ -50,6 +60,137 @@ async def signed_in_job_user(test_engine: AsyncEngine) -> AsyncIterator[tuple[Us
         await db.execute(delete(Job).where(Job.owner_id == user.id))
         await db.execute(delete(User).where(User.id == user.id))
         await db.commit()
+
+
+@pytest_asyncio.fixture
+async def new_job_browser(
+    database: Forwarder,
+    test_engine: AsyncEngine,
+    signed_in_job_user: tuple[User, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[SimulatedBrowser]:
+    # Leave submissions queued, so no worker starts and no model is called.
+    await set_admin_settings_row(test_engine, max_concurrent_jobs=0, osai_enabled=True)
+    monkeypatch.setattr(web_app._state, "job_manager", JobManager(jobs_dir=tmp_path))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "unused")
+    clear_settings_cache()
+    try:
+        async with user_simulation(root=new_job_page) as browser:
+            browser.http_client.cookies.set("session_token", signed_in_job_user[1])
+            try:
+                yield browser
+            finally:
+                clear_upload_storage()
+    finally:
+        clear_settings_cache()
+        await reset_admin_settings_row(test_engine)
+
+
+async def test_simple_discovery_without_osai(
+    new_job_browser: SimulatedBrowser,
+    signed_in_job_user: tuple[User, str],
+    test_engine: AsyncEngine,
+) -> None:
+    await set_admin_settings_row(test_engine, max_concurrent_jobs=0, max_iterations=1)
+    browser = new_job_browser
+    await browser.open("/")
+    await browser.should_not_see("Work with OSAI")
+    await browser.should_not_see(ui.number)
+    await browser.should_not_see("Hypothesis Generation")
+    await browser.should_see("Autonomous · Up to 1 iteration")
+    browser.find(ui.textarea).type("Why do corals bleach?")
+    browser.find("Start Discovery").click()
+    await browser.should_see("created and started!", retries=100)
+    async with AsyncSession(test_engine) as db:
+        job = (await db.scalars(select(Job).where(Job.owner_id == signed_in_job_user[0].id))).one()
+    assert job.research_question == "Why do corals bleach?"
+    assert job.status == JobStatus.QUEUED.value
+    assert job.max_iterations == 1
+    assert job.investigation_mode == "autonomous"
+    assert not job.use_hypotheses
+
+
+async def test_discovery_draft_survives_collapsing_settings_and_changing_mode(
+    new_job_browser: SimulatedBrowser,
+    signed_in_job_user: tuple[User, str],
+    test_engine: AsyncEngine,
+    tmp_path: Path,
+) -> None:
+    browser = new_job_browser
+    await browser.open("/")
+    await browser.should_see("Autonomous · Up to 10 iterations")
+    browser.find(ui.textarea).type("Why do corals bleach?")
+    [upload] = browser.find(ui.upload).elements
+    response = await browser.http_client.post(
+        upload.props["url"], files={"file": ("sites.csv", b"depth\n4\n", "text/csv")}
+    )
+    assert response.status_code == 200
+    await browser.should_see("Uploaded:", retries=50)
+    browser.find("Discovery settings").click()
+    browser.find(ui.number).clear().type("4")
+    browser.find("Hypothesis Generation").click()
+    browser.find("Coinvestigate Mode").click()
+    browser.find("Discovery settings").click()
+    await browser.should_not_see(ui.number)
+    summary = "Coinvestigate · Up to 4 iterations · Hypothesis generation"
+    await browser.should_see(summary)
+    [mode] = browser.find(ui.toggle).elements
+    with browser:
+        mode.value = "osai"
+    await browser.should_see("Start OSAI")
+    await browser.should_not_see("Discovery settings")
+    await browser.should_not_see(summary)
+    await browser.should_see("Why do corals bleach?")
+    with browser:
+        mode.value = "discovery"
+    await browser.should_see(summary)
+    browser.find("Start Discovery").click()
+    await browser.should_see("created and started!", retries=100)
+    async with AsyncSession(test_engine) as db:
+        job = (await db.scalars(select(Job).where(Job.owner_id == signed_in_job_user[0].id))).one()
+    assert job.research_question == "Why do corals bleach?"
+    assert job.max_iterations == 4
+    assert job.investigation_mode == "coinvestigate"
+    assert job.use_hypotheses
+    assert (tmp_path / str(job.id) / "data" / "sites.csv").read_bytes() == b"depth\n4\n"
+
+
+async def test_submit_reveals_and_focuses_invalid_discovery_setting(
+    new_job_browser: SimulatedBrowser,
+) -> None:
+    browser = new_job_browser
+    client = await browser.open("/")
+    browser.find(ui.textarea).type("Why do corals bleach?")
+    browser.find("Discovery settings").click()
+    [iterations] = browser.find(ui.number).clear().elements
+    browser.find("Discovery settings").click()
+    await browser.should_not_see(ui.number)
+    browser.find("Start Discovery").click()
+    await browser.should_see(ui.number)
+    assert iterations.error
+    await drain_outbox(client)
+    assert any(
+        kind == "run_javascript" and f'runMethod({iterations.id}, "focus"' in data["code"]
+        for _, _, (_, kind, data) in client.outbox.message_history
+    )
+
+
+async def test_new_admin_cap_reveals_setting_and_allows_correction(
+    new_job_browser: SimulatedBrowser,
+    test_engine: AsyncEngine,
+) -> None:
+    browser = new_job_browser
+    await browser.open("/")
+    browser.find(ui.textarea).type("Why do corals bleach?")
+    await set_admin_settings_row(test_engine, max_concurrent_jobs=0, max_iterations=1)
+    browser.find("Start Discovery").click()
+    await browser.should_see("A job may run at most 1", retries=50)
+    [iterations] = browser.find(ui.number).elements
+    assert iterations.min == iterations.max == 1
+    browser.find(ui.number).clear().type("1")
+    browser.find("Start Discovery").click()
+    await browser.should_see("created and started!", retries=100)
 
 
 def _upload_event(name: str, size_bytes: int, client: Client) -> UploadEventArguments:

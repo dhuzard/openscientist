@@ -19,6 +19,7 @@ from openscientist.webapp_components.components.badges import (
 )
 from openscientist.webapp_components.components.banners import render_alert_banner
 from openscientist.webapp_components.pages.job_detail.common import _JobDetailContext
+from openscientist.webapp_components.pages.job_detail.plan_details import render_plan_details
 from openscientist.webapp_components.pages.job_detail.plan_editor import PlanEditor
 from openscientist.webapp_components.pages.job_detail.plan_graph import render_plan_graph
 
@@ -146,7 +147,9 @@ async def render_plan_tab(context: _JobDetailContext) -> Callable[[], None]:
     editor.render_problems()
     with ui.card().classes("w-full gap-2"):
         editor.render_header()
-        _render_references(plan)
+        with ui.column().classes("w-full gap-2").bind_visibility_from(editor.settings, "expanded"):
+            _render_references(plan)
+            render_plan_details(editor)
     editor.render_actions()
     ui.label("Runs").classes("text-h6 mt-2")
     editor.render_runs()

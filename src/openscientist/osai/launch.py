@@ -37,13 +37,14 @@ from openscientist.osai.plan import (
     MAX_HANDOFF_FILES,
     AnalysisPlan,
     Catalog,
+    FieldPath,
     PlanSpec,
     RunBrief,
     RunInput,
     RunSpec,
     SiblingRun,
     excerpt,
-    plan_problems,
+    plan_field_problems,
     read_brief,
     resolve_plan,
 )
@@ -67,9 +68,12 @@ _HANDOFF_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 class LaunchError(Exception):
     """Why a plan or a run was not started or saved, in words for the owner."""
 
-    def __init__(self, message: str, problems: Iterable[str] = ()) -> None:
+    def __init__(
+        self, message: str, problems: Iterable[str] = (), *, field: FieldPath = ()
+    ) -> None:
         super().__init__(message)
         self.problems = list(problems)
+        self.field = field
 
 
 @dataclass(frozen=True)
@@ -205,20 +209,27 @@ def _ended_without_report(run_jobs: RunJobs) -> str | None:
     return _ended_badly(run_jobs)
 
 
+def active_run_state(run_jobs: RunJobs) -> RunState | None:
+    active = run_jobs.active
+    if active is None:
+        return None
+    if active.status == JobStatus.AWAITING_FEEDBACK:
+        return RunState(
+            "Waiting for your feedback", False, "Run again", "under way", feedback_job_id=active.id
+        )
+    return RunState(
+        f"Under way ({JobStatus(active.status).value.replace('_', ' ')})",
+        False,
+        "Run again",
+        "under way",
+    )
+
+
 def run_state(run: RunSpec, plan: PlanSpec, jobs: PlanJobs) -> RunState:
     run_jobs = jobs.of(run.key)
+    if state := active_run_state(run_jobs):
+        return state
     action = "Run again" if run_jobs.jobs else "Launch"
-    if (active := run_jobs.active) is not None:
-        if active.status == JobStatus.AWAITING_FEEDBACK:
-            return RunState(
-                "Waiting for your feedback", False, action, "under way", feedback_job_id=active.id
-            )
-        return RunState(
-            f"Under way ({JobStatus(active.status).value.replace('_', ' ')})",
-            False,
-            action,
-            "under way",
-        )
     blocked: list[str] = []
     waiting: list[str] = []
     for key in run.depends_on:
@@ -339,9 +350,13 @@ async def _live_catalog(user_id: UUID, stored: Catalog) -> Catalog:
 
 def _sound(plan: PlanSpec, catalog: Catalog) -> PlanSpec:
     resolved = resolve_plan(plan, catalog)
-    problems = plan_problems(resolved, catalog)
+    problems = plan_field_problems(resolved, catalog)
     if problems:
-        raise LaunchError("The plan has problems to fix first.", problems)
+        raise LaunchError(
+            "The plan has problems to fix first.",
+            [message for _, message in problems],
+            field=problems[0][0],
+        )
     return resolved
 
 
@@ -750,7 +765,10 @@ def parse_plan(value: object) -> PlanSpec:
         return PlanSpec.model_validate(value)
     except ValidationError as error:
         problems = []
-        for item in error.errors():
+        errors = error.errors()
+        for item in errors:
             place = " > ".join(str(part) for part in item["loc"])
             problems.append(f"{place}: {item['msg']}")
-        raise LaunchError("The plan has problems to fix first.", problems) from error
+        raise LaunchError(
+            "The plan has problems to fix first.", problems, field=errors[0]["loc"]
+        ) from error

@@ -10,6 +10,7 @@ from typing import Any
 from uuid import UUID
 
 from nicegui import ui
+from nicegui.binding import BindableProperty
 
 from openscientist.admin_settings import costs_visible, hide_cost_amounts
 from openscientist.agent.base import WORKFLOW_CATEGORY
@@ -18,6 +19,7 @@ from openscientist.job.types import JobStatus
 from openscientist.osai.launch import (
     LaunchError,
     PlanJobs,
+    active_run_state,
     draft_run,
     finished_runs,
     launch_ready_runs,
@@ -33,15 +35,19 @@ from openscientist.osai.plan import (
     ANALYSIS_PLAN_LABELS,
     MAX_DEPENDENCIES,
     Catalog,
+    FieldPath,
     PlanSpec,
     RunSpec,
     agent_names,
+    resolve_plan,
 )
 from openscientist.osai.store import StoredPlan
 from openscientist.webapp_components.components.banners import render_alert_banner
 from openscientist.webapp_components.components.common import (
     STATUS_COLORS,
+    SettingsButton,
     render_dialog_actions,
+    render_field_row,
 )
 from openscientist.webapp_components.pages.job_detail.common import _JobDetailContext
 from openscientist.webapp_components.pages.job_detail.plan_graph import render_plan_graph
@@ -63,12 +69,12 @@ _LIST_FIELDS = {
 _RUN_STATUS_POLL_SECONDS = 5.0
 
 
-def _job_states(jobs: PlanJobs) -> tuple[tuple[str, str], ...]:
+def _job_states(jobs: PlanJobs) -> tuple[tuple[str, str, str, str], ...]:
     """What the run cards show of the jobs, compared across ticks."""
     return tuple(
         sorted(
-            (str(job.id), str(job.status))
-            for run_jobs in jobs.runs.values()
+            (key, str(job.id), str(job.owner_id), str(job.status))
+            for key, run_jobs in jobs.runs.items()
             for job in run_jobs.jobs
         )
     )
@@ -88,6 +94,8 @@ class PlanEditor:
     edits survive a redraw of the run list.
     """
 
+    jobs = BindableProperty()
+
     def __init__(
         self,
         context: _JobDetailContext,
@@ -101,7 +109,12 @@ class PlanEditor:
         self.catalog: Catalog = stored.catalog
         self.proposed = stored.proposed
         self.version = stored.version
-        self.working: dict[str, Any] = plan.model_dump(mode="json")
+        self.saved = resolve_plan(plan, self.catalog)
+        self.working: dict[str, Any] = self.saved.model_dump(mode="json")
+        self.settings: SettingsButton
+        self.launch_all: ui.button
+        self.fields: dict[FieldPath, ui.element] = {}
+        self.analysis_sections: dict[int, ui.expansion] = {}
         self.list_text = {name: "\n".join(self.working.get(name) or []) for name in _LIST_FIELDS}
         self.jobs = jobs
         self.status_slots: dict[str, ui.element] = {}
@@ -121,11 +134,17 @@ class PlanEditor:
             ]
         return parse_plan(value)
 
-    def _current_plan(self) -> PlanSpec | None:
+    def _current_plan(self, *, mark_invalid: bool = False) -> PlanSpec | None:
         try:
             return self._form_plan()
-        except LaunchError:
+        except LaunchError as error:
+            if mark_invalid:
+                self._mark_field(error, focus=False)
             return None
+
+    def _resume_launches(self) -> None:
+        if not self.launch_all.enabled:
+            self.refresh_statuses(validity_only=True)
 
     def _checked_plan(self) -> PlanSpec | None:
         """The form's plan, or None with its problems shown."""
@@ -139,6 +158,31 @@ class PlanEditor:
     def _show_problems(self, error: LaunchError | None) -> None:
         self.problems = (str(error), error.problems) if error is not None else None
         self.render_problems.refresh()
+        if error is not None:
+            self._mark_field(error, focus=True)
+
+    def _mark_field(self, error: LaunchError, *, focus: bool) -> None:
+        if not error.field:
+            return
+        path = error.field
+        if isinstance(path[-1], int):
+            path = path[:-1]
+        field = self.fields.get(path)
+        if isinstance(field, (ui.input, ui.textarea, ui.select, ui.number)):
+            field.error = error.problems[0]
+        if not focus:
+            return
+        self.settings.expanded = True
+        if len(path) == 4 and path[2] == "analysis_plan":
+            if section := self.analysis_sections.get(int(path[1])):
+                section.open()
+        if field is not None:
+            field.run_method("focus")
+            # Quasar can focus the input before the expanded form has a layout.
+            ui.run_javascript(
+                f"requestAnimationFrame(() => getHtmlElement({field.id})"
+                "?.scrollIntoView({block: 'center'}))"
+            )
 
     @ui.refreshable_method
     def render_problems(self) -> None:
@@ -191,6 +235,7 @@ class PlanEditor:
             ui.notify(str(error), type="warning")
             return None
         self.version = saved_version
+        self.saved = plan
         self._show_problems(None)
         await self.render_runs.refresh()
         if not quiet:
@@ -312,30 +357,90 @@ class PlanEditor:
         self._add(run, launching=launching)
         return run
 
-    def _set_agent(self, run: dict[str, Any], agent_key: str) -> None:
-        """A new agent brings its own tools, and its own defaults for data and hypotheses."""
-        agent = self.catalog.agent(agent_key)
-        if agent is None or run["agent"] == agent_key:
+    def _change_role(self, run: dict[str, Any], picker: ui.select) -> None:
+        if run["agent"] == picker.value:
             return
-        run["agent"] = agent_key
-        run["tools"] = list(agent.tools)
-        run["use_hypotheses"] = agent.use_hypotheses
-        run["uses_data"] = agent.needs_data and bool(self.catalog.data_files)
-        self.render_runs.refresh()
+        agent = self.catalog.agent(picker.value)
+        picker.set_value(run["agent"])
+        if agent is None:
+            return
+        allowed = {tool.key for tool in self.catalog.tools}
+        tools = [key for key in agent.tools if key in allowed]
+        data = agent.needs_data and bool(self.catalog.data_files)
+        changes = []
+        current = set(run["tools"] or [])
+        if added := sorted(set(tools) - current):
+            changes.append(f"Add {', '.join(added)}")
+        if removed := sorted(current - set(tools)):
+            changes.append(f"Remove {', '.join(removed)}")
+        if data != bool(run["uses_data"]):
+            changes.append("Share uploaded data" if data else "Stop sharing uploaded data")
+        if agent.use_hypotheses != bool(run["use_hypotheses"]):
+            changes.append(f"Turn hypotheses {'on' if agent.use_hypotheses else 'off'}")
+
+        def apply() -> None:
+            run.update(
+                agent=agent.key, tools=tools, uses_data=data, use_hypotheses=agent.use_hypotheses
+            )
+            self.render_runs.refresh()
+
+        if not changes:
+            apply()
+            return
+        with ui.dialog() as dialog, ui.card().classes("w-full max-w-md gap-2"):
+            ui.label(f"Switch to {agent.name}?").classes("text-h6")
+            ui.label(agent.summary).classes("text-sm text-gray-600")
+            for change in changes:
+                ui.label(change).classes("font-medium")
+
+            def confirm() -> None:
+                dialog.close()
+                apply()
+
+            render_dialog_actions(
+                on_confirm=confirm, on_cancel=dialog.close, confirm_label="Change role"
+            )
+        dialog.open()
+
+    def _run_summary(self, run: dict[str, Any]) -> str:
+        role = self.catalog.agent(run["agent"])
+        count = run["max_iterations"]
+        limit = f"{count:g} iteration{'' if count == 1 else 's'}" if count else "Set iterations"
+        parts = [
+            role.name if role else run["agent"],
+            run["investigation_mode"].capitalize(),
+            limit,
+        ]
+        if run["uses_data"]:
+            parts.append("Uploaded data")
+        if run["use_hypotheses"] or (role and role.use_hypotheses):
+            parts.append("Hypotheses on" if run["use_hypotheses"] else "Hypotheses off")
+        if role and set(run["tools"] or []) != set(role.tools):
+            parts.append(", ".join(run["tools"]) or "No optional tools")
+        if skills := run["skills"]:
+            parts.append(f"{len(skills)} skill{'' if len(skills) == 1 else 's'}")
+        servers = [
+            server.name
+            for server in self.catalog.mcp_servers
+            if server.attached and server.key in run["mcp_servers"]
+        ]
+        if servers:
+            parts.append(f"MCP · {', '.join(servers)}")
+        if needs := run["depends_on"]:
+            parts.append(f"Builds on {len(needs)} run{'' if len(needs) == 1 else 's'}")
+        return " · ".join(parts)
 
     async def reload_jobs(self) -> None:
         jobs = await plan_jobs(self.plan_job_id, self.user_id)
-        launched = jobs.runs.keys() != self.jobs.runs.keys()
         changed = _job_states(jobs) != _job_states(self.jobs)
         self.jobs = jobs
-        if launched:
-            # A launched run can no longer be removed, so its card is redrawn.
-            await self.render_runs.refresh()
-        elif changed:
-            self.refresh_statuses()
+        self.refresh_statuses(validity_only=not changed)
 
-    def refresh_statuses(self) -> None:
-        plan = self._current_plan()
+    def refresh_statuses(self, *, validity_only: bool = False) -> None:
+        plan = self._current_plan(mark_invalid=True)
+        if validity_only and self.launch_all.enabled == (plan is not None):
+            return
+        self.launch_all.set_enabled(plan is not None)
         for key, slot in self.status_slots.items():
             slot.clear()
             run = plan.run(key) if plan is not None else None
@@ -348,36 +453,43 @@ class PlanEditor:
 
     def _render_status(self, key: str, run: RunSpec | None, plan: PlanSpec | None) -> None:
         run_jobs = self.jobs.of(key)
+        state = (
+            run_state(run, plan, self.jobs)
+            if run is not None and plan is not None
+            else active_run_state(run_jobs)
+        )
         with ui.row().classes("w-full items-center gap-3 flex-wrap"):
-            if run is not None and plan is not None:
-                state = run_state(run, plan, self.jobs)
-                if state.feedback_job_id is not None:
-                    ui.label(state.label).classes("text-sm font-bold text-orange-800")
-                    ui.button("Give feedback", icon="forum").props(
-                        f"dense unelevated color=orange href=/job/{state.feedback_job_id}"
-                    )
-                else:
-                    ui.label(state.label).classes("text-sm text-gray-700")
-                    ui.button(state.action, on_click=lambda k=key: self.launch(k)).props(
-                        "dense unelevated color=primary"
-                    ).set_enabled(state.can_launch)
-            else:
+            if state is None:
                 ui.label("Fix the plan's fields to launch this run.").classes(
                     "text-sm text-orange-700"
                 )
+            elif state.feedback_job_id is not None:
+                active = run_jobs.active
+                if active is not None and active.owner_id == self.user_id:
+                    ui.label(state.label).classes("text-sm font-bold text-orange-800")
+                    ui.button("Give feedback", icon="forum").props(
+                        f"dense unelevated color=orange href=/job/{state.feedback_job_id} "
+                        'target=_blank rel=noopener aria-label="Give feedback (opens in a new tab)"'
+                    )
+                else:
+                    ui.label("Waiting for feedback").classes("text-sm text-gray-700")
+            else:
+                ui.label(state.label).classes("text-sm text-gray-700")
+                ui.button(state.action, on_click=lambda k=key: self.launch(k)).props(
+                    "dense unelevated color=primary"
+                ).set_enabled(state.can_launch)
             for number, job in enumerate(run_jobs.jobs, start=1):
                 _render_job_link(f"Job {number}", job.id, job.status)
 
     @ui.refreshable_method
     def render_summary(self) -> None:
         plan = self._current_plan()
+        self.render_commitment.refresh()
         if plan is None or not plan.runs:
             return
         ui.label(summarize_plan(plan, self.jobs).text).classes("text-sm text-gray-700").props(
             'data-testid="plan-summary"'
         )
-        # The commitment sits beside the launch actions, and changes with the runs.
-        self.render_commitment.refresh()
 
     @ui.refreshable_method
     def render_commitment(self) -> None:
@@ -395,148 +507,265 @@ class PlanEditor:
     @ui.refreshable_method
     def render_runs(self) -> None:
         self.status_slots = {}
+        self.fields = {key: field for key, field in self.fields.items() if key[0] != "runs"}
+        self.analysis_sections = {}
         plan = self._current_plan()
+        self.launch_all.set_enabled(plan is not None)
         self.render_graph()
         self.render_summary()
         runs: list[dict[str, Any]] = self.working["runs"]
-        for run in runs:
-            self._render_run(run, runs, plan)
+        for index, run in enumerate(runs):
+            self._render_run(index, run, runs, plan)
+        for path, field in self.fields.items():
+            if path[0] == "runs" and isinstance(
+                field, (ui.input, ui.textarea, ui.select, ui.number)
+            ):
+                field.on_value_change(self._resume_launches)
+        if plan is None:
+            self._current_plan(mark_invalid=True)
 
     def _render_run(
-        self, run: dict[str, Any], runs: list[dict[str, Any]], plan: PlanSpec | None
+        self, index: int, run: dict[str, Any], runs: list[dict[str, Any]], plan: PlanSpec | None
     ) -> None:
         key = run["key"]
         others = {other["key"]: other["title"] for other in runs if other["key"] != key}
-        launched = bool(self.jobs.of(key).jobs)
         with ui.card().classes("w-full gap-2").props(f'data-run-key="{key}"'):
-            with ui.row().classes("w-full items-center justify-between"):
+            with (
+                ui.column()
+                .classes("w-full gap-1")
+                .bind_visibility_from(self.settings, "expanded", value=False)
+            ):
+                ui.label().bind_text_from(run, "title").classes("text-subtitle1 font-bold")
+                ui.label().bind_text_from(run, "research_question").classes("text-sm")
+                ui.label().bind_text_from(
+                    self.settings, "expanded", lambda _: self._run_summary(run)
+                ).classes("text-sm text-primary")
+            with (
+                ui.column().classes("w-full gap-2").bind_visibility_from(self.settings, "expanded")
+            ):
                 ui.label(f"Run {key}").classes("text-xs text-gray-500 font-mono")
-                remove = ui.button(icon="delete", on_click=lambda k=key: self.remove(k)).props(
-                    "flat dense round color=negative"
-                )
-                remove.set_enabled(not launched)
-                with remove:
-                    ui.tooltip(
-                        "A launched run stays in the plan."
-                        if launched
-                        else "Remove this run from the plan"
+                with render_field_row():
+                    self.fields["runs", index, "title"] = (
+                        ui.input("Title")
+                        .bind_value(run, "title")
+                        .classes("min-w-0 flex-1")
+                        .props("outlined dense")
                     )
-            ui.input("Title").bind_value(run, "title").classes("w-full").props("outlined dense")
-            self._render_job_fields(run, others, launched=launched)
+                    remove = ui.button(icon="delete", on_click=lambda k=key: self.remove(k)).props(
+                        'flat dense round color=negative aria-label="Remove run"'
+                    )
+                    remove.bind_enabled_from(
+                        self, "jobs", lambda jobs: key not in jobs.runs and len(runs) > 1
+                    )
+                    with remove:
+                        hint = (
+                            "A plan needs at least one run. Add another before removing this one."
+                            if len(runs) == 1
+                            else "Remove this run from the plan"
+                        )
+                        ui.tooltip("").bind_text_from(
+                            self,
+                            "jobs",
+                            lambda jobs: (
+                                "A launched run stays in the plan." if key in jobs.runs else hint
+                            ),
+                        )
+                self._render_job_fields(index, run, others)
             ui.separator()
             slot = ui.column().classes("w-full")
             self.status_slots[key] = slot
             with slot:
                 self._render_status(key, plan.run(key) if plan is not None else None, plan)
 
-    def _render_job_fields(
-        self, run: dict[str, Any], others: dict[str, str], *, launched: bool
-    ) -> None:
+    def _render_job_fields(self, index: int, run: dict[str, Any], others: dict[str, str]) -> None:
         catalog = self.catalog
         agents = {agent.key: agent.name for agent in catalog.agents}
         # OSAI's proposal may name an agent the catalog lacks; saving names the problem.
         agents.setdefault(run["agent"], f"{run['agent']} (not offered here)")
-        ui.select(
-            agents,
-            label="Agent",
-            value=run["agent"],
-            on_change=lambda e, r=run: self._set_agent(r, e.value),
-        ).classes("w-full").props("outlined dense")
-        ui.textarea("Research question").bind_value(run, "research_question").classes(
-            "w-full"
-        ).props("outlined dense autogrow")
-        ui.textarea("What the run hands over").bind_value(run, "objective").classes("w-full").props(
-            "outlined dense autogrow"
+        self.fields["runs", index, "agent"] = (
+            ui.select(
+                agents,
+                label="Agent",
+                value=run["agent"],
+                on_change=lambda e: self._change_role(run, e.sender),
+            )
+            .classes("w-full")
+            .props("outlined dense")
         )
-        with ui.expansion("Analysis plan", icon="fact_check").classes("w-full"):
-            if launched:
-                ui.label(
-                    "This run was launched, so its analysis plan stays as it was registered."
-                ).classes("text-sm text-gray-600")
+        self.fields["runs", index, "research_question"] = (
+            ui.textarea("Research question")
+            .bind_value(run, "research_question")
+            .classes("w-full")
+            .props("outlined dense autogrow")
+        )
+        self.fields["runs", index, "objective"] = (
+            ui.textarea("What the run hands over")
+            .bind_value(run, "objective")
+            .classes("w-full")
+            .props("outlined dense autogrow")
+        )
+        with ui.expansion("Analysis plan", icon="fact_check").classes("w-full") as section:
+            self.analysis_sections[index] = section
+            ui.label(
+                "This run was launched, so its analysis plan stays as it was registered."
+            ).classes("text-sm text-gray-600").bind_visibility_from(
+                self, "jobs", lambda jobs: run["key"] in jobs.runs
+            )
             for name, label in ANALYSIS_PLAN_LABELS.items():
-                ui.input(label).bind_value(run["analysis_plan"], name).classes("w-full").props(
-                    "outlined dense"
-                ).set_enabled(not launched)
+                self.fields["runs", index, "analysis_plan", name] = (
+                    ui.input(label)
+                    .bind_value(run["analysis_plan"], name)
+                    .classes("w-full")
+                    .props("outlined dense")
+                    .bind_enabled_from(self, "jobs", lambda jobs: run["key"] not in jobs.runs)
+                )
         if run.get("rationale"):
             ui.label(f"Why: {run['rationale']}").classes("text-sm text-gray-600")
+        skills = {
+            skill.key: skill.name for skill in catalog.skills if skill.category != WORKFLOW_CATEGORY
+        }
+        attached = {server.key: server.name for server in catalog.mcp_servers if server.attached}
         with ui.row().classes("w-full gap-4 flex-wrap"):
-            ui.select(
-                {
-                    skill.key: skill.name
-                    for skill in catalog.skills
-                    if skill.category != WORKFLOW_CATEGORY
-                },
-                label="Skills",
-                multiple=True,
-            ).bind_value(run, "skills").classes("min-w-64 flex-1").props("outlined dense use-chips")
-            ui.select(
-                [tool.key for tool in catalog.tools], label="Tools", multiple=True
-            ).bind_value(run, "tools").classes("min-w-64 flex-1").props("outlined dense use-chips")
-        with ui.row().classes("w-full gap-4 flex-wrap items-center"):
-            ui.select(
-                {server.key: server.name for server in catalog.mcp_servers},
-                label="MCP servers",
-                multiple=True,
-            ).bind_value(run, "mcp_servers").classes("min-w-64 flex-1").props(
-                "outlined dense use-chips"
-            )
-            ui.select(
-                others,
-                label="Builds on",
-                multiple=True,
-                on_change=lambda _: self.render_graph.refresh(),
-            ).bind_value(run, "depends_on").classes("min-w-64 flex-1").props(
-                "outlined dense use-chips"
-            )
+            self._render_choices(index, run, "skills", "Skills", skills)
+            self._render_choices(index, run, "tools", "Tools", [tool.key for tool in catalog.tools])
+        with ui.row().classes("w-full gap-4 flex-wrap"):
+            self._render_choices(index, run, "mcp_servers", "MCP servers", attached)
+            self._render_choices(index, run, "depends_on", "Builds on", others)
         with ui.row().classes("w-full gap-6 items-center flex-wrap"):
-            ui.number(
-                "Iterations", min=1, max=catalog.limits.max_iterations, step=1, precision=0
-            ).bind_value(run, "max_iterations", forward=lambda v: int(v or 1)).classes(
-                "w-28"
-            ).props("outlined dense")
+            self.fields["runs", index, "max_iterations"] = (
+                ui.number("Iterations", min=1, max=catalog.limits.max_iterations, step=1)
+                .bind_value(run, "max_iterations")
+                .on_value_change(lambda _: self.render_commitment.refresh())
+                .classes("w-28")
+                .props("outlined dense")
+            )
             ui.switch("Hypotheses").bind_value(run, "use_hypotheses")
-            ui.switch("Uploaded data").bind_value(run, "uses_data").set_enabled(
-                bool(catalog.data_files)
+            self.fields["runs", index, "uses_data"] = (
+                ui.switch("Uploaded data")
+                .bind_value(run, "uses_data")
+                .set_enabled(bool(catalog.data_files or run["uses_data"]))
             )
             ui.toggle({"autonomous": "Autonomous", "coinvestigate": "Coinvestigate"}).bind_value(
                 run, "investigation_mode"
             ).props("dense no-caps")
 
+    def _render_choices(
+        self,
+        index: int,
+        run: dict[str, Any],
+        field: str,
+        label: str,
+        options: dict[str, str] | list[str],
+    ) -> None:
+        # A proposal may contain unavailable recommendations. Keep them separate
+        # from selectable grants until the owner explicitly removes them.
+        chosen = run[field] or []
+        unavailable = [key for key in chosen if key not in options]
+
+        def change() -> None:
+            run[field] = [*picker.value, *unavailable]
+            if field == "depends_on":
+                self.refresh_statuses()
+
+        with ui.column().classes("w-full min-w-0 sm:flex-1 gap-1"):
+            picker = (
+                ui.select(
+                    options,
+                    label=label,
+                    multiple=True,
+                    value=[key for key in chosen if key in options],
+                    on_change=change,
+                )
+                .classes("w-full")
+                .props("outlined dense use-chips")
+                .set_enabled(bool(options))
+            )
+            self.fields["runs", index, field] = picker
+            if unavailable:
+                ui.label(f"Unavailable {label} · {', '.join(unavailable)}").classes(
+                    "text-sm text-gray-600"
+                )
+
+                def remove_unavailable() -> None:
+                    run[field] = picker.value
+                    self.render_runs.refresh()
+
+                ui.button("Remove unavailable items", on_click=remove_unavailable).props(
+                    "flat dense"
+                )
+
     def render_header(self) -> None:
         w = self.working
-        ui.input("Plan title").bind_value(w, "title").classes("w-full").props("outlined dense")
-        ui.textarea("Research question").bind_value(w, "research_question").classes("w-full").props(
-            "outlined autogrow"
-        )
-        ui.textarea("Approach").bind_value(w, "summary").classes("w-full").props(
-            "outlined autogrow"
-        )
-        ui.textarea("Background").bind_value(w, "background").classes("w-full").props(
-            "outlined autogrow"
-        )
-        for name, label in _LIST_FIELDS.items():
-            ui.textarea(f"{label} (one per line)").bind_value(self.list_text, name).classes(
-                "w-full"
-            ).props("outlined autogrow")
+        with ui.row().classes("w-full items-center justify-between"):
+            ui.label().bind_text_from(w, "title").classes(
+                "w-full sm:flex-1 min-w-0 break-words text-h6"
+            )
+            self.settings = SettingsButton("OSAI settings")
+        with (
+            ui.column()
+            .classes("w-full gap-2")
+            .bind_visibility_from(self.settings, "expanded", value=False)
+        ):
+            ui.label().bind_text_from(w, "research_question").classes("text-body1 font-medium")
+            ui.label().bind_text_from(w, "summary").classes("text-sm whitespace-pre-wrap")
+            with (
+                ui.column()
+                .classes("gap-1")
+                .bind_visibility_from(self.list_text, "open_questions", bool)
+            ):
+                ui.label(_LIST_FIELDS["open_questions"]).classes("font-bold")
+                ui.label().bind_text_from(self.list_text, "open_questions").classes(
+                    "whitespace-pre-wrap"
+                )
+        with ui.column().classes("w-full gap-2").bind_visibility_from(self.settings, "expanded"):
+            self.fields["title",] = (
+                ui.input("Plan title")
+                .bind_value(w, "title")
+                .classes("w-full")
+                .props("outlined dense")
+            )
+            for name, label in (
+                ("research_question", "Research question"),
+                ("summary", "Approach"),
+                ("background", "Background"),
+            ):
+                self.fields[name,] = (
+                    ui.textarea(label)
+                    .bind_value(w, name)
+                    .classes("w-full")
+                    .props("outlined dense autogrow")
+                )
+            for name, label in _LIST_FIELDS.items():
+                self.fields[name,] = (
+                    ui.textarea(f"{label} (one per line)")
+                    .bind_value(self.list_text, name)
+                    .classes("w-full")
+                    .props("outlined dense autogrow")
+                )
 
     def render_actions(self) -> None:
+        for field in self.fields.values():
+            if isinstance(field, (ui.input, ui.textarea)):
+                field.on_value_change(self._resume_launches)
         with ui.row().classes("w-full gap-2 flex-wrap") as self.anchor:
             ui.button("Save plan", icon="save", on_click=lambda: self._guarded(self.save)).props(
                 "color=primary"
             )
-            ui.button("Launch all ready runs", icon="play_arrow", on_click=self.launch_ready).props(
-                "color=primary outline"
-            )
-            ui.button("Add run", icon="add", on_click=self._open_add_dialog).props("outline")
+            self.launch_all = ui.button(
+                "Launch all ready runs", icon="play_arrow", on_click=self.launch_ready
+            ).props("color=primary outline")
+            ui.button("Add run", icon="add", on_click=self._open_add_dialog).props(
+                "outline"
+            ).bind_visibility_from(self.settings, "expanded")
             ui.button(
                 "Combine finished runs", icon="merge", on_click=self._open_combine_dialog
-            ).props("outline")
+            ).props("outline").bind_visibility_from(self.settings, "expanded")
             if self.proposed is not None:
                 ui.button(
                     "Reset to OSAI's proposal",
                     icon="restart_alt",
                     on_click=self._confirm_reset,
-                ).props("flat color=grey")
+                ).props("flat color=grey").bind_visibility_from(self.settings, "expanded")
             with ui.row().classes("items-center gap-4"):
                 self.render_commitment()
 

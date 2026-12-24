@@ -16,6 +16,7 @@ import pytest
 import pytest_asyncio
 from nicegui import app, background_tasks, storage, ui
 from nicegui.client import Client
+from nicegui.testing import user_simulation
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -359,6 +360,7 @@ async def test_a_share_reads_the_plan_without_the_form(
     assert "Gut microbes and anxiety" in texts
     assert {"The lit-a run", "The lit-b run", "The synthesis run"} <= set(texts)
     assert not _buttons(client, "Save plan")
+    assert not _buttons(client, "OSAI settings")
     assert not _buttons(client, "Launch")
     assert not _buttons(client, "Launch all ready runs")
     assert _graph_keys(client) == ["lit-a", "lit-b", "synthesis"]
@@ -374,6 +376,7 @@ async def test_a_public_reader_sees_no_plan(
     assert "The plan is not shown here" in texts
     assert "The lit-a run" not in texts
     assert not _buttons(client, "Save plan")
+    assert not _buttons(client, "OSAI settings")
     assert not _buttons(client, "Download plan (JSON)")
 
 
@@ -427,6 +430,8 @@ async def test_work_with_osai_starts_a_plan_job(
     [mode] = _elements(client, ui.toggle)
     [iterations] = _elements(client, ui.number)
     [button] = [b for b in _elements(client, ui.button) if b.text == "Start Discovery"]
+    assert not _shown(iterations)
+    _click(client, _buttons(client, "Discovery settings")[0])
     assert _shown(iterations)
 
     with client:
@@ -476,6 +481,143 @@ async def test_the_new_page_offers_osai_only_while_an_administrator_allows_it(
 
 
 @pytest.mark.asyncio
+async def test_last_unlaunched_run_cannot_be_removed(
+    database: Forwarder, plan_page: PlanPage, served_page: ServedPage, test_engine: AsyncEngine
+) -> None:
+    async with test_engine.begin() as conn:
+        await conn.execute(delete(Job).where(Job.id == plan_page.run_job.id))
+        await conn.execute(
+            update(ResearchPlan)
+            .where(ResearchPlan.job_id == plan_page.plan_job.id)
+            .values(proposed=plan(run("lit-a")).model_dump(mode="json"))
+        )
+    client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
+    assert not _remove_button(client, "lit-a").enabled
+
+
+@pytest.mark.asyncio
+async def test_only_attached_servers_are_available_in_the_editor(
+    database: Forwarder, plan_page: PlanPage, served_page: ServedPage, test_engine: AsyncEngine
+) -> None:
+    proposal = plan(run("lit-a", mcp_servers=["allen-brain"]))
+    async with test_engine.begin() as conn:
+        await conn.execute(
+            update(ResearchPlan)
+            .where(ResearchPlan.job_id == plan_page.plan_job.id)
+            .values(proposed=proposal.model_dump(mode="json"))
+        )
+    client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
+    [picker] = [s for s in _elements(client, ui.select) if s.label == "MCP servers"]
+    assert picker.options == {"openscientist-tools": "OpenScientist tools"}
+    assert picker.value == []
+    assert "Unavailable MCP servers · allen-brain" in _texts(client)
+
+
+@pytest.mark.asyncio
+async def test_expert_choices_survive_collapse_save_and_reload(
+    database: Forwarder, plan_page: PlanPage, test_engine: AsyncEngine
+) -> None:
+    root = _detail_page(plan_page.owner, plan_page.plan_job.id)
+    async with user_simulation(root=root) as browser:
+        browser.http_client.cookies.set("session_token", plan_page.owner.token)
+        await browser.open("/")
+        await browser.should_see("OSAI settings")
+        await browser.should_not_see(kind=ui.select, content="Agent")
+        browser.find("OSAI settings").click()
+        await browser.should_see(kind=ui.select, content="Agent")
+        with browser:
+            [card] = [
+                c for c in browser.find(ui.card).elements if c.props.get("data-run-key") == "lit-b"
+            ]
+            selects = {s.label: s for s in card.descendants() if isinstance(s, ui.select)}
+            selects["Tools"].set_value(["search_pubmed"])
+            selects["MCP servers"].set_value(["openscientist-tools"])
+            selects["Builds on"].set_value(["lit-a"])
+            [iterations] = [n for n in card.descendants() if isinstance(n, ui.number)]
+            iterations.set_value(4.0)
+        browser.find("OSAI settings").click()
+        await browser.should_not_see(kind=ui.select, content="Agent")
+        await browser.should_see("4 iterations")
+        await browser.should_see("search_pubmed · MCP · OpenScientist tools · Builds on 1 run")
+        await browser.should_see("7 iterations in all")
+        browser.find("Save plan").click()
+        await browser.should_see("Plan saved")
+        edited = (await _plan_row(test_engine, plan_page.plan_job.id)).edited
+        assert edited is not None
+        run = edited["runs"][1]
+        assert run["max_iterations"] == 4
+        assert run["tools"] == ["search_pubmed"]
+        assert run["mcp_servers"] == ["openscientist-tools"]
+        assert run["depends_on"] == ["lit-a"]
+        await browser.open("/")
+        await browser.should_see("4 iterations")
+        browser.find("OSAI settings").click()
+        await browser.should_see(kind=ui.select, content="Agent")
+        assert [n.value for n in sorted(browser.find(ui.number).elements, key=lambda n: n.id)] == [
+            3,
+            4,
+            3,
+        ]
+
+
+@pytest.mark.asyncio
+async def test_a_new_admin_limit_reveals_the_affected_run_and_stops_launch(
+    database: Forwarder,
+    plan_page: PlanPage,
+    served_page: ServedPage,
+    test_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    [toggle] = _buttons(client, "OSAI settings")
+    _click(client, toggle)
+    field = _elements(client, ui.number)[1]
+    with client:
+        field.set_value(5)
+    _click(client, toggle)
+    await set_admin_settings_row(test_engine, max_iterations=4, max_concurrent_jobs=0)
+    await _click_and_wait(client, _buttons(client, "Launch")[0], monkeypatch)
+    assert _shown(field) and field.value == 5
+    assert field.error is not None and "at most 4" in field.error
+    assert (await _plan_row(test_engine, plan_page.plan_job.id)).edited is None
+    assert await _launched(test_engine, plan_page) == []
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_nested_field_is_revealed_on_save(
+    database: Forwarder,
+    plan_page: PlanPage,
+    served_page: ServedPage,
+    test_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    [toggle] = _buttons(client, "OSAI settings")
+    _click(client, toggle)
+    expansions = [e for e in _elements(client, ui.expansion) if e.text == "Analysis plan"]
+    field = [i for i in _elements(client, ui.input) if i.props.get("label") == "Planned test"][1]
+    with client:
+        field.value = "x" * 601
+    _click(client, toggle)
+    assert not _shown(field)
+    await _click_and_wait(client, _buttons(client, "Save plan")[0], monkeypatch)
+    assert _shown(field) and expansions[1].value
+    assert any(
+        kind == "run_javascript" and "scrollIntoView" in data["code"]
+        for _, kind, data in client.outbox.messages
+    )
+    assert any(
+        kind == "run_javascript"
+        and f"runMethod({field.id}," in data["code"]
+        and "focus" in data["code"]
+        for _, kind, data in client.outbox.messages
+    )
+    assert (await _plan_row(test_engine, plan_page.plan_job.id)).edited is None
+
+
+@pytest.mark.asyncio
 async def test_every_save_stores_the_title_as_the_form_shows_it(
     database: Forwarder,
     plan_page: PlanPage,
@@ -484,6 +626,7 @@ async def test_every_save_stores_the_title_as_the_form_shows_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
     [title] = [i for i in _elements(client, ui.input) if i.props.get("label") == "Plan title"]
     [save] = _buttons(client, "Save plan")
 
@@ -548,6 +691,129 @@ async def test_a_run_waiting_for_feedback_links_the_owner_to_the_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("title", ["A revised title", ""], ids=["valid", "incomplete"])
+async def test_live_feedback_survives_another_runs_draft(
+    database: Forwarder,
+    plan_page: PlanPage,
+    served_page: ServedPage,
+    test_engine: AsyncEngine,
+    title: str,
+) -> None:
+    page = plan_page
+    async with test_engine.begin() as conn:
+        await conn.execute(
+            update(Job)
+            .where(Job.id == page.run_job.id)
+            .values(status="running", investigation_mode="coinvestigate")
+        )
+    client = await _open(served_page, page.owner, page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
+    [a, b, _] = [c for c in _elements(client, ui.card) if c.props.get("data-run-key")]
+    [field] = [e for e in b.descendants() if isinstance(e, ui.input) and e.label == "Title"]
+    with client:
+        field.set_value(title)
+    async with test_engine.begin() as conn:
+        await conn.execute(
+            update(Job).where(Job.id == page.run_job.id).values(status="awaiting_feedback")
+        )
+    await asyncio.gather(_poll_runs(client), _poll_runs(client))
+
+    [give] = _buttons(client, "Give feedback")
+    assert give in a.descendants() and _shown(give)
+    assert give.props["href"] == f"/job/{page.run_job.id}"
+    assert give.props["target"] == "_blank" and give.props["rel"] == "noopener"
+    assert "new tab" in give.props["aria-label"]
+    assert field in b.descendants() and _shown(field) and field.value == title
+    assert bool(field.error) == (not title)
+    assert _buttons(client, "Launch all ready runs")[0].enabled == bool(title)
+    assert any(button.enabled for button in _buttons(client, "Launch")) == bool(title)
+    if not title:
+        with client:
+            field.set_value("A corrected title")
+        assert not field.error
+        assert any(button.enabled for button in _buttons(client, "Launch"))
+    assert (await _plan_row(test_engine, page.plan_job.id)).edited is None
+    assert not await _launched(test_engine, page)
+
+
+async def _poll_runs(client: Client) -> None:
+    [tick] = [
+        timer.callback
+        for timer in _elements(client, ui.timer)
+        if timer.callback is not None and timer.callback.__name__ == "_poll"
+    ]
+    with client:
+        await tick()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed", ["deleted", "private", "public"])
+async def test_feedback_disappears_when_an_attempt_is_no_longer_owned(
+    database: Forwarder,
+    plan_page: PlanPage,
+    served_page: ServedPage,
+    test_engine: AsyncEngine,
+    removed: str,
+) -> None:
+    page = plan_page
+    child = Job.id == page.run_job.id
+    async with test_engine.begin() as conn:
+        await conn.execute(update(Job).where(child).values(status="awaiting_feedback"))
+    client = await _open(served_page, page.owner, page.plan_job.id)
+    assert _buttons(client, "Give feedback")
+    _click(client, _buttons(client, "OSAI settings")[0])
+    field = [e for e in _elements(client, ui.input) if e.label == "Title"][1]
+    with client:
+        field.set_value("")
+    async with test_engine.begin() as conn:
+        if removed == "deleted":
+            await conn.execute(delete(Job).where(child))
+        else:
+            await conn.execute(
+                update(Job)
+                .where(child)
+                .values(owner_id=page.stranger.user.id, is_public=removed == "public")
+            )
+    await _poll_runs(client)
+    assert not _buttons(client, "Give feedback")
+    assert "Waiting for your feedback" not in _texts(client)
+    assert ("Job 1" in _texts(client)) == (removed == "public")
+    assert _remove_button(client, "lit-a").enabled == (removed != "public")
+    assert field in _elements(client, ui.input) and field.value == ""
+    assert not any(button.enabled for button in _buttons(client, "Launch"))
+
+
+@pytest.mark.asyncio
+async def test_live_feedback_does_not_accept_a_stale_plan(
+    database: Forwarder,
+    plan_page: PlanPage,
+    served_page: ServedPage,
+    test_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = plan_page
+    client = await _open(served_page, page.owner, page.plan_job.id)
+    row = await _plan_row(test_engine, page.plan_job.id)
+    changed = PlanSpec.model_validate(row.proposed)
+    changed.title = "Another tab saved this plan"
+    await plan_editor.save_plan(
+        page.manager, page.plan_job.id, page.owner.user.id, changed, version=row.updated_at
+    )
+    async with test_engine.begin() as conn:
+        await conn.execute(
+            update(Job).where(Job.id == page.run_job.id).values(status="awaiting_feedback")
+        )
+    await _poll_runs(client)
+    [give] = _buttons(client, "Give feedback")
+    assert give.props["href"] == f"/job/{page.run_job.id}"
+    await _click_and_wait(client, _buttons(client, "Launch")[0], monkeypatch)
+    assert "The plan changed since this page loaded it. Reload the page." in _notices(client)
+    saved = await _plan_row(test_engine, page.plan_job.id)
+    assert PlanSpec.model_validate(saved.edited).title == changed.title
+    assert not await _launched(test_engine, page)
+
+
+@pytest.mark.asyncio
 async def test_combine_preselects_the_finished_runs_and_adds_a_run(
     database: Forwarder,
     plan_page: PlanPage,
@@ -557,6 +823,7 @@ async def test_combine_preselects_the_finished_runs_and_adds_a_run(
     (plan_page.jobs_root / str(plan_page.run_job.id) / "final_report.md").write_text("# Lit A\n")
     await _finished_run(test_engine, plan_page, "lit-b", "# Lit B\n")
     client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
     _click(client, _buttons(client, "Combine finished runs")[0])
     [chosen] = [
         s for s in _elements(client, ui.select) if s.props.get("label") == "Runs to combine"
@@ -579,6 +846,7 @@ async def test_combine_offers_every_agent_that_reads_the_reports_of_earlier_runs
     (plan_page.jobs_root / str(plan_page.run_job.id) / "final_report.md").write_text("# Lit A\n")
     await _finished_run(test_engine, plan_page, "lit-b", "# Lit B\n")
     client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
     _click(client, _buttons(client, "Combine finished runs")[0])
 
     # The dialog's select comes after those of the runs in the form.
@@ -597,6 +865,7 @@ async def test_the_owner_registers_an_analysis_plan_that_readers_see(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
     expansions = [e for e in _elements(client, ui.expansion) if e.text == "Analysis plan"]
     assert len(expansions) == 3
     assert not any(e.value for e in expansions), "the analysis plan starts collapsed"
@@ -617,6 +886,7 @@ async def test_the_analysis_plan_of_a_launched_run_cannot_be_typed_over(
     database: Forwarder, plan_page: PlanPage, served_page: ServedPage
 ) -> None:
     client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
     labels = set(ANALYSIS_PLAN_LABELS.values())
     fields = [i for i in _elements(client, ui.input) if i.props.get("label") in labels]
     assert len(fields) == 3 * len(labels)
@@ -689,6 +959,7 @@ async def test_a_plan_too_large_to_store_is_refused_on_the_page_with_the_problem
         stored.proposed = proposal.model_dump(mode="json")
         await db.commit()
     client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
     [background] = [
         t for t in _elements(client, ui.textarea) if t.props.get("label") == "Background"
     ]
@@ -716,6 +987,7 @@ async def test_combine_adds_and_launches_in_one_step(
     (plan_page.jobs_root / str(plan_page.run_job.id) / "final_report.md").write_text("# Lit A\n")
     lit_b = await _finished_run(test_engine, plan_page, "lit-b", "# Lit B\n")
     client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
     _click(client, _buttons(client, "Combine finished runs")[0])
 
     await _click_and_wait(client, _buttons(client, "Add and launch")[0], monkeypatch)
@@ -789,6 +1061,7 @@ async def test_the_owner_adds_a_run_saves_and_goes_back_to_osais_proposal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
     _click(client, _buttons(client, "Add run")[0])
     agent = [s for s in _elements(client, ui.select) if s.props.get("label") == "Agent"][-1]
     agent.set_value("critic")
@@ -835,6 +1108,7 @@ async def test_removing_a_run_updates_the_graph_and_saved_dependencies(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
     _click(client, _remove_button(client, "lit-b"))
     await _until(lambda: _graph_keys(client) == ["lit-a", "synthesis"], "the updated graph")
     await _click_and_wait(client, _buttons(client, "Save plan")[0], monkeypatch)
@@ -855,26 +1129,53 @@ async def test_changing_a_runs_agent_saves_its_new_defaults(
     test_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    async with test_engine.begin() as conn:
+        await conn.execute(
+            update(ResearchPlan)
+            .where(ResearchPlan.job_id == plan_page.plan_job.id)
+            .values(catalog=catalog(data_files=("study.csv",)).model_dump(mode="json"))
+        )
     client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
     [card] = [c for c in _elements(client, ui.card) if c.props.get("data-run-key") == "lit-b"]
     [agent] = [
         s
         for s in card.descendants()
         if isinstance(s, ui.select) and s.props.get("label") == "Agent"
     ]
+    [question] = [
+        t
+        for t in card.descendants()
+        if isinstance(t, ui.textarea) and t.label == "Research question"
+    ]
+    draft = "Does the duration of the study affect the outcome?"
     with client:
-        agent.set_value("generalist")
+        question.set_value(draft)
+        agent.set_value("statistician")
+    assert {
+        "Add execute_code",
+        "Remove search_pubmed",
+        "Turn hypotheses on",
+        "Share uploaded data",
+    } <= set(_texts(client))
+    _click(client, _buttons(client, "Cancel")[-1])
+    assert agent.value == "literature-scout"
+    with client:
+        agent.set_value("statistician")
+    _click(client, _buttons(client, "Change role")[-1])
+    _click(client, _buttons(client, "OSAI settings")[0])
     await _click_and_wait(client, _buttons(client, "Save plan")[0], monkeypatch)
 
     edited = (await _plan_row(test_engine, plan_page.plan_job.id)).edited
     assert edited is not None
     [changed] = [r for r in edited["runs"] if r["key"] == "lit-b"]
-    profile = catalog().agent("generalist")
+    profile = catalog().agent("statistician")
     assert profile is not None
+    assert changed["research_question"] == draft
     assert changed["agent"] == profile.key
     assert changed["tools"] == profile.tools
     assert changed["use_hypotheses"] is profile.use_hypotheses
-    assert changed["uses_data"] is False
+    assert changed["uses_data"] is True
 
 
 @pytest.mark.asyncio
@@ -888,6 +1189,7 @@ async def test_combine_requires_two_selected_reports_before_launch(
     (plan_page.jobs_root / str(plan_page.run_job.id) / "final_report.md").write_text("# Lit A\n")
     lit_b = await _finished_run(test_engine, plan_page, "lit-b", "# Lit B\n")
     client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
     _click(client, _buttons(client, "Combine finished runs")[0])
     [chosen] = [
         s for s in _elements(client, ui.select) if s.props.get("label") == "Runs to combine"
@@ -908,6 +1210,7 @@ async def test_an_incomplete_run_keeps_the_draft_open_for_correction(
     served_page: ServedPage,
 ) -> None:
     client = await _open(served_page, plan_page.owner, plan_page.plan_job.id)
+    _click(client, _buttons(client, "OSAI settings")[0])
     _click(client, _buttons(client, "Add run")[0])
     title = [i for i in _elements(client, ui.input) if i.props.get("label") == "Title"][-1]
     title.set_value("Follow up")
