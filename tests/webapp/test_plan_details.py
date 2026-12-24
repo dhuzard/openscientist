@@ -5,12 +5,139 @@
 
 from nicegui import ui
 from nicegui.testing import user_simulation
-from sqlalchemy import delete
+from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from openscientist.database.models import Job, Session
+from openscientist.database.models import Job, JobDataFile, Session
+from openscientist.osai.plan import RunInput
+from tests.admin_row import set_admin_settings_row
 from tests.db_outage import Forwarder
-from tests.webapp.test_osai_pages import PlanPage, _detail_page, plan_page  # noqa: F401
+from tests.webapp.conftest import ServedPage
+from tests.webapp.test_osai_pages import (
+    PlanPage,
+    _buttons,
+    _click,
+    _detail_page,
+    _elements,
+    _open,
+    _poll_runs,
+    _shown,
+    _texts,
+    plan_page,  # noqa: F401
+)
+
+
+async def test_attempt_keeps_its_brief_and_limit_while_editing_and_polling(
+    database: Forwarder, plan_page: PlanPage, test_engine: AsyncEngine, served_page: ServedPage
+) -> None:
+    page = plan_page
+    assert page.run_job.brief
+    source = RunInput(
+        run_key="lit-b",
+        title="Previous report",
+        research_question="What did the scout find?",
+        job_id="not-for-display",
+        file="inputs/lit-b-report.md",
+    )
+    brief = dict(
+        page.run_job.brief,
+        agent_name="Original scout",
+        tools=["execute_code"],
+        inputs=[source.model_dump(mode="json")],
+    )
+    async with AsyncSession(test_engine) as db:
+        await db.execute(
+            update(Job)
+            .where(Job.id == page.run_job.id)
+            .values(
+                brief=brief, status="running", investigation_mode="coinvestigate", max_iterations=7
+            )
+        )
+        db.add(
+            JobDataFile(
+                job_id=page.run_job.id,
+                filename="private.txt",
+                file_path="data/private.txt",
+                file_type="other",
+                file_size=20,
+            )
+        )
+        await db.commit()
+    client = await _open(served_page, page.owner, page.plan_job.id)
+    attempt = "Original scout · Coinvestigate · 7 iterations"
+    assert any(
+        label.text == "This attempt" and _shown(label) for label in _elements(client, ui.label)
+    )
+    assert any(attempt in text for text in _texts(client))
+    assert any(
+        "1 uploaded file" in text and "execute_code" in text and "lit-b" in text
+        for text in _texts(client)
+    )
+    assert all(
+        "not-for-display" not in text and "private.txt" not in text for text in _texts(client)
+    )
+    _click(client, _buttons(client, "OSAI settings")[0])
+    field = _elements(client, ui.number)[0]
+    with client:
+        field.set_value(6)
+    await set_admin_settings_row(test_engine, max_iterations=4, max_concurrent_jobs=0)
+    await _poll_runs(client)
+    assert field in _elements(client, ui.number) and field.value == 6
+    assert "Unsaved edits" in _texts(client)
+    assert "Next run · Unsaved edits" in _texts(client)
+    assert any(
+        "Saved settings · Literature scout · Autonomous · 3 iterations" in text
+        for text in _texts(client)
+    )
+    assert any("Literature scout · Autonomous · 6 iterations" in text for text in _texts(client))
+    assert any("Current limit · 4 iterations" in text for text in _texts(client))
+    assert any(attempt in text for text in _texts(client))
+    with client:
+        field.set_value(3)
+    assert "Unsaved edits" not in _texts(client)
+    async with test_engine.begin() as conn:
+        await conn.execute(
+            update(Job).where(Job.id == page.run_job.id).values(owner_id=page.reader.user.id)
+        )
+    await _poll_runs(client)
+    assert not any(
+        label.text == "This attempt" and _shown(label) for label in _elements(client, ui.label)
+    )
+    assert all("Original scout" not in text for text in _texts(client))
+
+
+async def test_missing_attempt_fields_are_unknown_and_launch_saves_the_whole_draft(
+    database: Forwarder, plan_page: PlanPage, test_engine: AsyncEngine
+) -> None:
+    page = plan_page
+    assert page.run_job.brief
+    brief = {
+        key: value for key, value in page.run_job.brief.items() if key not in {"tools", "inputs"}
+    }
+    async with test_engine.begin() as conn:
+        await conn.execute(update(Job).where(Job.id == page.run_job.id).values(brief=brief))
+    async with user_simulation(root=_detail_page(page.owner, page.plan_job.id)) as browser:
+        browser.http_client.cookies.set("session_token", page.owner.token)
+        await browser.open("/")
+        await browser.should_see("Uploaded data unknown")
+        await browser.should_see("Optional tools unknown")
+        await browser.should_see("Inputs unknown")
+        browser.find("OSAI settings").click()
+        with browser:
+            title = browser.find(kind=ui.input, content="Plan title").elements.pop()
+            title.set_value("My new plan title")
+        await browser.should_see("Unsaved edits")
+        browser.find("OSAI settings").click()
+        await browser.should_see("Launching saves the entire plan first.")
+        browser.find(kind=ui.button, content="Launch all ready runs").click()
+        await browser.should_see("Launched 1 run", retries=30)
+        await browser.should_not_see("Unsaved edits")
+        await browser.should_see("Saved plan")
+        await browser.should_not_see(kind=ui.label, content="OSAI's proposal")
+        await browser.open("/")
+        await browser.should_see("My new plan title")
+        await browser.should_see("Saved plan")
+        await browser.should_not_see("Unsaved edits")
 
 
 async def test_attempts_link_to_their_own_log_and_keep_the_draft(

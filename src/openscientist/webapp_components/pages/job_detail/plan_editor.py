@@ -12,7 +12,7 @@ from uuid import UUID
 from nicegui import ui
 from nicegui.binding import BindableProperty
 
-from openscientist.admin_settings import costs_visible, hide_cost_amounts
+from openscientist.admin_settings import costs_visible, current_admin_settings, hide_cost_amounts
 from openscientist.agent.base import WORKFLOW_CATEGORY
 from openscientist.auth import is_current_user_admin
 from openscientist.job.types import JobStatus
@@ -46,11 +46,14 @@ from openscientist.webapp_components.components.banners import render_alert_bann
 from openscientist.webapp_components.components.common import (
     STATUS_COLORS,
     SettingsButton,
-    feedback_pause_summary,
     render_dialog_actions,
     render_field_row,
 )
 from openscientist.webapp_components.pages.job_detail.common import _JobDetailContext
+from openscientist.webapp_components.pages.job_detail.plan_details import (
+    attempt_summaries,
+    run_mode_summary,
+)
 from openscientist.webapp_components.pages.job_detail.plan_graph import render_plan_graph
 from openscientist.webapp_components.utils.client_guard import session_checked_timer
 from openscientist.webapp_components.utils.permissions import (
@@ -96,6 +99,9 @@ class PlanEditor:
     """
 
     jobs = BindableProperty()
+    is_proposal = BindableProperty()
+    attempts = BindableProperty()
+    iteration_limit = BindableProperty()
 
     def __init__(
         self,
@@ -110,10 +116,13 @@ class PlanEditor:
         self.catalog: Catalog = stored.catalog
         self.proposed = stored.proposed
         self.version = stored.version
+        self.is_proposal = stored.edited is None
         self.saved = resolve_plan(plan, self.catalog)
         self.working: dict[str, Any] = self.saved.model_dump(mode="json")
         self.settings: SettingsButton
         self.launch_all: ui.button
+        self.save_state: ui.label
+        self.next_runs: dict[str, tuple[ui.label, ui.label, ui.label]] = {}
         self.fields: dict[FieldPath, ui.element] = {}
         self.analysis_sections: dict[int, ui.expansion] = {}
         self.list_text = {name: "\n".join(self.working.get(name) or []) for name in _LIST_FIELDS}
@@ -143,7 +152,26 @@ class PlanEditor:
                 self._mark_field(error, focus=False)
             return None
 
-    def _resume_launches(self) -> None:
+    def _draft_changed(self) -> None:
+        plan = self._current_plan()
+        state = "Saved proposal" if self.is_proposal else "Saved plan"
+        self.save_state.set_text(state if plan == self.saved else "Unsaved edits")
+        for run in self.working["runs"]:
+            key = run["key"]
+            heading, summary, previous = self.next_runs[key]
+            saved = self.saved.run(key)
+            changed = (
+                plan.run(key) != saved
+                if plan
+                else saved is None or run != saved.model_dump(mode="json")
+            )
+            heading.set_text("Next run · Unsaved edits" if changed else "Next run")
+            current = self._run_summary(run)
+            summary.set_text(current)
+            before = self._run_summary(saved.model_dump(mode="json")) if changed and saved else None
+            previous.set_visibility(before is not None and before != current)
+            if before:
+                previous.set_text(f"Saved settings · {before}")
         if not self.launch_all.enabled:
             self.refresh_statuses(validity_only=True)
 
@@ -237,6 +265,7 @@ class PlanEditor:
             return None
         self.version = saved_version
         self.saved = plan
+        self.is_proposal = False
         self._show_problems(None)
         await self.render_runs.refresh()
         if not quiet:
@@ -405,25 +434,18 @@ class PlanEditor:
 
     def _run_summary(self, run: dict[str, Any]) -> str:
         role = self.catalog.agent(run["agent"])
-        count = run["max_iterations"]
-        limit = f"{count:g} iteration{'' if count == 1 else 's'}" if count else "Set iterations"
         parts = [
-            role.name if role else run["agent"],
-            run["investigation_mode"].capitalize(),
-            limit,
+            run_mode_summary(
+                role.name if role else run["agent"],
+                run["investigation_mode"],
+                run["max_iterations"],
+            ),
+            "Uploaded data on" if run["uses_data"] else "Uploaded data off",
+            "Hypotheses on" if run["use_hypotheses"] else "Hypotheses off",
+            f"Optional tools {', '.join(run['tools'] or []) or 'none'}",
         ]
-        if run["investigation_mode"] == "coinvestigate" and (
-            pause := feedback_pause_summary(count)
-        ):
-            parts.append(pause)
-        if run["uses_data"]:
-            parts.append("Uploaded data")
-        if run["use_hypotheses"] or (role and role.use_hypotheses):
-            parts.append("Hypotheses on" if run["use_hypotheses"] else "Hypotheses off")
-        if role and set(run["tools"] or []) != set(role.tools):
-            parts.append(", ".join(run["tools"]) or "No optional tools")
         if skills := run["skills"]:
-            parts.append(f"{len(skills)} skill{'' if len(skills) == 1 else 's'}")
+            parts.append(f"Skills {', '.join(skills)}")
         servers = [
             server.name
             for server in self.catalog.mcp_servers
@@ -432,11 +454,20 @@ class PlanEditor:
         if servers:
             parts.append(f"MCP · {', '.join(servers)}")
         if needs := run["depends_on"]:
-            parts.append(f"Builds on {len(needs)} run{'' if len(needs) == 1 else 's'}")
+            parts.append(
+                f"Builds on {len(needs)} run{'' if len(needs) == 1 else 's'} ({', '.join(needs)})"
+            )
+        else:
+            parts.append("Inputs none")
         return " · ".join(parts)
+
+    async def load_attempt_settings(self, jobs: PlanJobs) -> None:
+        self.iteration_limit = (await current_admin_settings()).max_iterations
+        self.attempts = await attempt_summaries(jobs, self.user_id)
 
     async def reload_jobs(self) -> None:
         jobs = await plan_jobs(self.plan_job_id, self.user_id)
+        await self.load_attempt_settings(jobs)
         changed = _job_states(jobs) != _job_states(self.jobs)
         self.jobs = jobs
         self.refresh_statuses(validity_only=not changed)
@@ -512,6 +543,7 @@ class PlanEditor:
     @ui.refreshable_method
     def render_runs(self) -> None:
         self.status_slots = {}
+        self.next_runs = {}
         self.fields = {key: field for key, field in self.fields.items() if key[0] != "runs"}
         self.analysis_sections = {}
         plan = self._current_plan()
@@ -523,9 +555,10 @@ class PlanEditor:
             self._render_run(index, run, runs, plan)
         for path, field in self.fields.items():
             if path[0] == "runs" and isinstance(
-                field, (ui.input, ui.textarea, ui.select, ui.number)
+                field, (ui.input, ui.textarea, ui.select, ui.number, ui.switch, ui.toggle)
             ):
-                field.on_value_change(self._resume_launches)
+                field.on_value_change(self._draft_changed)
+        self._draft_changed()
         if plan is None:
             self._current_plan(mark_invalid=True)
 
@@ -535,16 +568,26 @@ class PlanEditor:
         key = run["key"]
         others = {other["key"]: other["title"] for other in runs if other["key"] != key}
         with ui.card().classes("w-full gap-2").props(f'data-run-key="{key}"'):
+            ui.label().bind_text_from(run, "title").classes(
+                "text-subtitle1 font-bold max-w-full break-words"
+            )
             with (
                 ui.column()
-                .classes("w-full gap-1")
-                .bind_visibility_from(self.settings, "expanded", value=False)
+                .classes("w-full gap-0 text-sm")
+                .bind_visibility_from(self, "attempts", lambda attempts: key in attempts)
             ):
-                ui.label().bind_text_from(run, "title").classes("text-subtitle1 font-bold")
-                ui.label().bind_text_from(run, "research_question").classes("text-sm")
+                ui.label("This attempt").classes("font-bold")
                 ui.label().bind_text_from(
-                    self.settings, "expanded", lambda _: self._run_summary(run)
-                ).classes("text-sm text-primary")
+                    self, "attempts", lambda attempts: attempts.get(key, "")
+                ).classes("max-w-full break-words text-gray-700")
+            with ui.column().classes("w-full gap-0 text-sm"):
+                heading = ui.label().classes("font-bold")
+                summary = ui.label().classes("max-w-full break-words text-primary")
+                previous = ui.label().classes("max-w-full break-words text-gray-600")
+                self.next_runs[key] = heading, summary, previous
+            ui.label().bind_text_from(run, "research_question").classes(
+                "text-sm max-w-full break-words"
+            ).bind_visibility_from(self.settings, "expanded", value=False)
             with (
                 ui.column().classes("w-full gap-2").bind_visibility_from(self.settings, "expanded")
             ):
@@ -638,21 +681,25 @@ class PlanEditor:
             self._render_choices(index, run, "depends_on", "Builds on", others)
         with ui.row().classes("w-full gap-6 items-center flex-wrap"):
             self.fields["runs", index, "max_iterations"] = (
-                ui.number("Iterations", min=1, max=catalog.limits.max_iterations, step=1)
+                ui.number("Iterations", min=1, step=1)
                 .bind_value(run, "max_iterations")
                 .on_value_change(lambda _: self.render_commitment.refresh())
                 .classes("w-28")
                 .props("outlined dense")
             )
-            ui.switch("Hypotheses").bind_value(run, "use_hypotheses")
+            self.fields["runs", index, "use_hypotheses"] = ui.switch("Hypotheses").bind_value(
+                run, "use_hypotheses"
+            )
             self.fields["runs", index, "uses_data"] = (
                 ui.switch("Uploaded data")
                 .bind_value(run, "uses_data")
                 .set_enabled(bool(catalog.data_files or run["uses_data"]))
             )
-            ui.toggle({"autonomous": "Autonomous", "coinvestigate": "Coinvestigate"}).bind_value(
-                run, "investigation_mode"
-            ).props("dense no-caps")
+            self.fields["runs", index, "investigation_mode"] = (
+                ui.toggle({"autonomous": "Autonomous", "coinvestigate": "Coinvestigate"})
+                .bind_value(run, "investigation_mode")
+                .props("dense no-caps")
+            )
 
     def _render_choices(
         self,
@@ -751,7 +798,17 @@ class PlanEditor:
     def render_actions(self) -> None:
         for field in self.fields.values():
             if isinstance(field, (ui.input, ui.textarea)):
-                field.on_value_change(self._resume_launches)
+                field.on_value_change(self._draft_changed)
+        with ui.row().classes("w-full gap-2 text-sm items-center"):
+            self.save_state = ui.label().classes("font-bold").props('role="status"')
+            ui.label(
+                "Launching saves the entire plan first. Existing attempts keep their settings."
+            )
+            ui.label().bind_text_from(
+                self,
+                "iteration_limit",
+                lambda cap: f"Current limit · {cap} iteration{'' if cap == 1 else 's'} per run",
+            ).classes("text-gray-700")
         with ui.row().classes("w-full gap-2 flex-wrap") as self.anchor:
             ui.button("Save plan", icon="save", on_click=lambda: self._guarded(self.save)).props(
                 "color=primary"

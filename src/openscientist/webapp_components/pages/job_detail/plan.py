@@ -135,15 +135,14 @@ async def render_plan_tab(context: _JobDetailContext) -> Callable[[], None]:
         return _no_op
 
     editor = PlanEditor(context, stored, plan, jobs)
+    await editor.load_attempt_settings(jobs)
     if stored.edited is None:
-        render_alert_banner(
-            title="OSAI's proposal",
-            message=(
-                "Review the plan, change what you want, then launch its runs. Launching "
-                "saves the plan first."
-            ),
-            severity="info",
-        )
+        with ui.column().classes("w-full").bind_visibility_from(editor, "is_proposal"):
+            render_alert_banner(
+                title="OSAI's proposal",
+                message="Review the plan, change what you want, then launch its runs.",
+                severity="info",
+            )
     editor.render_problems()
     with ui.card().classes("w-full gap-2"):
         editor.render_header()
